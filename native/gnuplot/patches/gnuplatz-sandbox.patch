@@ -1,0 +1,894 @@
+diff --git a/src/plot.c b/src/plot.c
+index 0a84fa5..ef8e68c 100644
+--- a/src/plot.c
++++ b/src/plot.c
+@@ -233,7 +233,10 @@ main(int argc_orig, char **argv)
+ 
+ /* make sure that we really have revoked root access, this might happen if
+    gnuplot is compiled without vga support but is installed suid by mistake */
+-#ifdef __linux__
++/* GNUPLATZ: Android's zygote seccomp policy rejects setuid() even when it
++   would be a no-op, and an app process can never hold root. The executable
++   only runs inside the app's own unprivileged UID. */
++#if defined(__linux__) && !defined(__ANDROID__)
+     if (setuid(getuid()) != 0) {
+ 	fprintf(stderr,"gnuplot: refusing to run at elevated privilege\n");
+ 	exit(EXIT_FAILURE);
+diff --git a/src/sandbox.c b/src/sandbox.c
+new file mode 100644
+index 0000000..74029e8
+--- /dev/null
++++ b/src/sandbox.c
+@@ -0,0 +1,751 @@
++/*
++ * GNUPLATZ sandbox for gnuplot 6.0.5 (Android / Linux).
++ *
++ * Defence in depth:
++ *   1. Enter a private per-run directory supplied by the engine.
++ *   2. Lower CPU, heap, address-space, file-size, stack, core and fd limits.
++ *      The heap budget is enforced in our malloc/calloc/realloc/free wrappers
++ *      (bionic's Scudo allocator reserves a large virtual range, so RLIMIT_AS
++ *      alone cannot express a small heap limit on Android); RLIMIT_AS is set
++ *      relative to the allocator's current virtual size as a second fence.
++ *   3. Install a seccomp-BPF deny filter before main(): no new processes,
++ *      no exec, no sockets/network, no mounts/namespaces, no ptrace, no BPF.
++ *   4. Interpose fopen/tmpfile/popen/pclose/system at link time. Reads are
++ *      confined to the per-run directory; writes are confined to out.svg;
++ *      scratch tmpfile()s are anonymous files in the per-run directory;
++ *      all shell and pipe operations fail with EPERM.
++ *
++ * gnuplot is also built without PIPES, external functions, plugins, Lua,
++ * readline history and all terminal drivers except SVG.
++ */
++#define _GNU_SOURCE
++
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/prctl.h>
++#include <sys/resource.h>
++#include <sys/stat.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++#include <linux/audit.h>
++#include <linux/filter.h>
++#include <linux/seccomp.h>
++
++#include "sandbox.h"
++
++#ifndef PATH_MAX
++#define PATH_MAX 4096
++#endif
++
++#if defined(__aarch64__)
++#define GP_AUDIT_ARCH AUDIT_ARCH_AARCH64
++#elif defined(__x86_64__)
++#define GP_AUDIT_ARCH AUDIT_ARCH_X86_64
++#else
++#error "GNUPLATZ sandbox supports arm64-v8a and x86_64 only"
++#endif
++
++static char gp_sandbox_root[PATH_MAX];
++static size_t gp_sandbox_root_len;
++static int gp_sandbox_ready;
++static size_t gp_alloc_budget;
++static size_t gp_alloc_used;
++
++/* Sum of all mappings of this process, from /proc/self/statm (in bytes). */
++static rlim_t gp_sbx_current_vmsize(void)
++{
++    int fd;
++    char buf[128];
++    ssize_t n;
++    unsigned long pages = 0;
++    long page_size;
++
++    fd = open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
++    if (fd < 0)
++        return 0;
++    n = read(fd, buf, sizeof(buf) - 1);
++    close(fd);
++    if (n <= 0)
++        return 0;
++    buf[n] = '\0';
++    if (sscanf(buf, "%lu", &pages) != 1 || pages == 0)
++        return 0;
++    page_size = sysconf(_SC_PAGESIZE);
++    if (page_size <= 0)
++        return 0;
++    return (rlim_t)pages * (rlim_t)page_size;
++}
++
++static void gp_sbx_write(int fd, const char *text)
++{
++    size_t len;
++
++    if (!text)
++        return;
++    len = strlen(text);
++    while (len > 0) {
++        ssize_t n = write(fd, text, len);
++        if (n <= 0)
++            break;
++        text += n;
++        len -= (size_t)n;
++    }
++}
++
++static void gp_sbx_message(const char *message, const char *detail)
++{
++    char buf[PATH_MAX + 160];
++    int n;
++
++    n = snprintf(buf, sizeof(buf), "GNUPLATZ sandbox: %s%s%s\n",
++                 message ? message : "blocked", detail ? ": " : "",
++                 detail ? detail : "");
++    if (n > 0)
++        gp_sbx_write(STDERR_FILENO, buf);
++}
++
++static void __attribute__((noreturn)) gp_sbx_fatal(const char *message)
++{
++    gp_sbx_message(message, NULL);
++    _exit(126);
++}
++
++static long gp_sbx_env_long(const char *name, long fallback, long minimum, long maximum)
++{
++    const char *value = getenv(name);
++    char *end = NULL;
++    long parsed;
++
++    if (!value || !*value)
++        return fallback;
++    errno = 0;
++    parsed = strtol(value, &end, 10);
++    if (errno != 0 || end == value || *end != '\0')
++        return fallback;
++    if (parsed < minimum)
++        parsed = minimum;
++    if (parsed > maximum)
++        parsed = maximum;
++    return parsed;
++}
++
++static void gp_sbx_limit(int resource, rlim_t soft, rlim_t hard, const char *name)
++{
++    struct rlimit lim;
++
++    lim.rlim_cur = soft;
++    lim.rlim_max = hard;
++    if (setrlimit(resource, &lim) != 0)
++        gp_sbx_fatal(name);
++}
++
++static void gp_sbx_add_deny(struct sock_filter *filter, size_t *count, int nr)
++{
++    if (nr < 0)
++        return;
++    filter[(*count)++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned int)nr, 0, 1);
++    filter[(*count)++] = (struct sock_filter)BPF_STMT(
++        BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
++}
++
++#define GP_DENY(name) gp_sbx_add_deny(filter, &count, __NR_##name)
++
++static void gp_sbx_seccomp(void)
++{
++    struct sock_filter filter[128];
++    struct sock_fprog program;
++    size_t count = 0;
++
++    /* Reject syscalls made from a foreign ABI / architecture. */
++#ifdef __NR_execve
++    GP_DENY(execve);
++#endif
++#ifdef __NR_execveat
++    GP_DENY(execveat);
++#endif
++    /* No process creation. */
++#ifdef __NR_fork
++    GP_DENY(fork);
++#endif
++#ifdef __NR_vfork
++    GP_DENY(vfork);
++#endif
++#ifdef __NR_clone
++    GP_DENY(clone);
++#endif
++#ifdef __NR_clone3
++    GP_DENY(clone3);
++#endif
++    /* No networking. */
++#ifdef __NR_socket
++    GP_DENY(socket);
++#endif
++#ifdef __NR_socketpair
++    GP_DENY(socketpair);
++#endif
++#ifdef __NR_connect
++    GP_DENY(connect);
++#endif
++#ifdef __NR_bind
++    GP_DENY(bind);
++#endif
++#ifdef __NR_listen
++    GP_DENY(listen);
++#endif
++#ifdef __NR_accept
++    GP_DENY(accept);
++#endif
++#ifdef __NR_accept4
++    GP_DENY(accept4);
++#endif
++#ifdef __NR_sendto
++    GP_DENY(sendto);
++#endif
++#ifdef __NR_recvfrom
++    GP_DENY(recvfrom);
++#endif
++#ifdef __NR_sendmsg
++    GP_DENY(sendmsg);
++#endif
++#ifdef __NR_recvmsg
++    GP_DENY(recvmsg);
++#endif
++#ifdef __NR_shutdown
++    GP_DENY(shutdown);
++#endif
++#ifdef __NR_getsockname
++    GP_DENY(getsockname);
++#endif
++#ifdef __NR_getpeername
++    GP_DENY(getpeername);
++#endif
++#ifdef __NR_setsockopt
++    GP_DENY(setsockopt);
++#endif
++#ifdef __NR_getsockopt
++    GP_DENY(getsockopt);
++#endif
++    /* No tracing, privilege or namespace escape. */
++#ifdef __NR_ptrace
++    GP_DENY(ptrace);
++#endif
++#ifdef __NR_process_vm_readv
++    GP_DENY(process_vm_readv);
++#endif
++#ifdef __NR_process_vm_writev
++    GP_DENY(process_vm_writev);
++#endif
++#ifdef __NR_mount
++    GP_DENY(mount);
++#endif
++#ifdef __NR_umount2
++    GP_DENY(umount2);
++#endif
++#ifdef __NR_pivot_root
++    GP_DENY(pivot_root);
++#endif
++#ifdef __NR_chroot
++    GP_DENY(chroot);
++#endif
++#ifdef __NR_unshare
++    GP_DENY(unshare);
++#endif
++#ifdef __NR_setns
++    GP_DENY(setns);
++#endif
++#ifdef __NR_kexec_load
++    GP_DENY(kexec_load);
++#endif
++#ifdef __NR_kexec_file_load
++    GP_DENY(kexec_file_load);
++#endif
++#ifdef __NR_init_module
++    GP_DENY(init_module);
++#endif
++#ifdef __NR_finit_module
++    GP_DENY(finit_module);
++#endif
++#ifdef __NR_delete_module
++    GP_DENY(delete_module);
++#endif
++#ifdef __NR_open_by_handle_at
++    GP_DENY(open_by_handle_at);
++#endif
++#ifdef __NR_name_to_handle_at
++    GP_DENY(name_to_handle_at);
++#endif
++#ifdef __NR_bpf
++    GP_DENY(bpf);
++#endif
++#ifdef __NR_perf_event_open
++    GP_DENY(perf_event_open);
++#endif
++#ifdef __NR_userfaultfd
++    GP_DENY(userfaultfd);
++#endif
++#ifdef __NR_io_uring_setup
++    GP_DENY(io_uring_setup);
++#endif
++#ifdef __NR_io_uring_enter
++    GP_DENY(io_uring_enter);
++#endif
++#ifdef __NR_io_uring_register
++    GP_DENY(io_uring_register);
++#endif
++    /* No credential changes (the process is already an unprivileged app). */
++#ifdef __NR_setuid
++    GP_DENY(setuid);
++#endif
++#ifdef __NR_setgid
++    GP_DENY(setgid);
++#endif
++#ifdef __NR_setreuid
++    GP_DENY(setreuid);
++#endif
++#ifdef __NR_setregid
++    GP_DENY(setregid);
++#endif
++#ifdef __NR_setresuid
++    GP_DENY(setresuid);
++#endif
++#ifdef __NR_setresgid
++    GP_DENY(setresgid);
++#endif
++#ifdef __NR_setgroups
++    GP_DENY(setgroups);
++#endif
++#ifdef __NR_capset
++    GP_DENY(capset);
++#endif
++#ifdef __NR_keyctl
++    GP_DENY(keyctl);
++#endif
++#ifdef __NR_add_key
++    GP_DENY(add_key);
++#endif
++#ifdef __NR_request_key
++    GP_DENY(request_key);
++#endif
++
++    if (count + 6 > sizeof(filter) / sizeof(filter[0]))
++        gp_sbx_fatal("internal seccomp filter overflow");
++
++    /* Drop the initial syscall-number check and build the final program. */
++    {
++        struct sock_filter full[140];
++        size_t n = 0;
++
++        full[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
++                                                 (unsigned int)offsetof(struct seccomp_data, arch));
++        full[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, GP_AUDIT_ARCH, 1, 0);
++        full[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
++        full[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
++                                                 (unsigned int)offsetof(struct seccomp_data, nr));
++        memcpy(&full[n], filter, count * sizeof(filter[0]));
++        n += count;
++        full[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
++
++        program.len = (unsigned short)n;
++        program.filter = full;
++
++        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
++            gp_sbx_fatal("unable to set no_new_privs");
++        if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) != 0)
++            gp_sbx_fatal("unable to install seccomp filter");
++    }
++}
++
++__attribute__((constructor(101)))
++static void gp_sandbox_init(void)
++{
++    const char *requested;
++
++    requested = getenv("GNUPLATZ_SANDBOX_DIR");
++    char resolved[PATH_MAX];
++    long cpu_seconds = gp_sbx_env_long("GNUPLATZ_CPU_SECONDS", 5, 1, 60);
++    long memory_bytes = gp_sbx_env_long("GNUPLATZ_MEMORY_BYTES", 268435456L, 33554432L, 2147483648L);
++    long output_bytes = gp_sbx_env_long("GNUPLATZ_OUTPUT_BYTES", 4194304L, 65536L, 33554432L);
++    long stack_bytes = gp_sbx_env_long("GNUPLATZ_STACK_BYTES", 8388608L, 1048576L, 67108864L);
++    long nofile = gp_sbx_env_long("GNUPLATZ_NOFILE", 32, 16, 256);
++
++    if (!requested || requested[0] != '/')
++        gp_sbx_fatal("GNUPLATZ_SANDBOX_DIR must be an absolute path");
++    if (!realpath(requested, resolved))
++        gp_sbx_fatal("run directory does not exist");
++    if (strlen(resolved) + 32 >= sizeof(gp_sandbox_root))
++        gp_sbx_fatal("run directory path is too long");
++    strcpy(gp_sandbox_root, resolved);
++    gp_sandbox_root_len = strlen(gp_sandbox_root);
++    while (gp_sandbox_root_len > 1 && gp_sandbox_root[gp_sandbox_root_len - 1] == '/')
++        gp_sandbox_root[--gp_sandbox_root_len] = '\0';
++
++    umask(077);
++    if (chdir(gp_sandbox_root) != 0)
++        gp_sbx_fatal("unable to enter run directory");
++
++    gp_alloc_budget = (size_t)memory_bytes;
++
++    gp_sbx_limit(RLIMIT_CORE, 0, 0, "unable to disable core dumps");
++    gp_sbx_limit(RLIMIT_CPU, (rlim_t)cpu_seconds, (rlim_t)cpu_seconds + 1,
++                 "unable to limit CPU time");
++    /*
++     * bionic's Scudo allocator keeps a multi-gigabyte PROT_NONE reservation,
++     * so a flat RLIMIT_AS of a few hundred MiB breaks every allocation. The
++     * real heap cap lives in the gp_alloc_* wrappers below; this rlimit adds
++     * the allocator's current virtual size + the budget + 256 MiB headroom as
++     * a fence against runaway mappings made outside those wrappers.
++     */
++    {
++        rlim_t current_vm = gp_sbx_current_vmsize();
++        if (current_vm > 0) {
++            rlim_t as_limit = current_vm + (rlim_t)memory_bytes + (rlim_t)(256UL * 1024UL * 1024UL);
++            struct rlimit as_lim;
++            as_lim.rlim_cur = as_limit;
++            as_lim.rlim_max = as_limit;
++            (void)setrlimit(RLIMIT_AS, &as_lim);
++        }
++    }
++    gp_sbx_limit(RLIMIT_FSIZE, (rlim_t)output_bytes, (rlim_t)output_bytes,
++                 "unable to limit output size");
++    gp_sbx_limit(RLIMIT_STACK, (rlim_t)stack_bytes, (rlim_t)stack_bytes,
++                 "unable to limit stack size");
++    gp_sbx_limit(RLIMIT_NOFILE, (rlim_t)nofile, (rlim_t)nofile,
++                 "unable to limit open files");
++
++    gp_sbx_seccomp();
++    gp_sandbox_ready = 1;
++}
++
++static int gp_sbx_path_is_under_root(const char *path)
++{
++    if (!path || strncmp(path, gp_sandbox_root, gp_sandbox_root_len) != 0)
++        return 0;
++    return path[gp_sandbox_root_len] == '\0' || path[gp_sandbox_root_len] == '/';
++}
++
++/*
++ * Writes are accepted only for the single engine-controlled output path.
++ * gnuplot's "set output 'out.svg'" uses the relative name; the engine also
++ * accepts the absolute equivalent. Everything else is refused.
++ */
++static int gp_sbx_is_output_path(const char *path)
++{
++    char expected[PATH_MAX];
++    const char *p = path;
++
++    if (!path || !*path)
++        return 0;
++    while (p[0] == '.' && p[1] == '/')
++        p += 2;
++    if (snprintf(expected, sizeof(expected), "%s/out.svg", gp_sandbox_root) >= (int)sizeof(expected))
++        return 0;
++    if (p[0] == '/')
++        return strcmp(p, expected) == 0;
++    return strcmp(p, "out.svg") == 0;
++}
++
++/*
++ * Reads are confined to the real run directory after symlink resolution.
++ * Missing files keep normal ENOENT semantics; an existing path outside the
++ * run directory is refused and logged to stderr.
++ */
++static int gp_sbx_resolve_read(const char *path, char *resolved)
++{
++    char candidate[PATH_MAX];
++    int n;
++
++    if (!path || !*path)
++        return 0;
++    if (path[0] == '|' || path[0] == '<') {
++        gp_sbx_message("pipe input is disabled", path);
++        errno = EPERM;
++        return 0;
++    }
++    if (path[0] == '/')
++        n = snprintf(candidate, sizeof(candidate), "%s", path);
++    else
++        n = snprintf(candidate, sizeof(candidate), "%s/%s", gp_sandbox_root, path);
++    if (n < 0 || n >= (int)sizeof(candidate)) {
++        errno = ENAMETOOLONG;
++        return 0;
++    }
++    if (!realpath(candidate, resolved)) {
++        /* Do not leak whether an out-of-root path exists. */
++        errno = ENOENT;
++        return 0;
++    }
++    if (!gp_sbx_path_is_under_root(resolved)) {
++        gp_sbx_message("read outside the run directory is blocked", path);
++        errno = EACCES;
++        return 0;
++    }
++    return 1;
++}
++
++FILE *__real_fopen(const char *path, const char *mode);
++
++FILE *__wrap_fopen(const char *path, const char *mode)
++{
++    char resolved[PATH_MAX];
++    int writing;
++
++    if (!gp_sandbox_ready) {
++        errno = EPERM;
++        return NULL;
++    }
++    if (!path || !mode) {
++        errno = EINVAL;
++        return NULL;
++    }
++    writing = strpbrk(mode, "wa+") != NULL;
++    if (writing) {
++        if (!gp_sbx_is_output_path(path)) {
++            gp_sbx_message("write is restricted to out.svg", path);
++            errno = EACCES;
++            return NULL;
++        }
++        return __real_fopen(path, mode);
++    }
++    if (!gp_sbx_resolve_read(path, resolved))
++        return NULL;
++    return __real_fopen(resolved, mode);
++}
++
++FILE *__real_tmpfile(void);
++
++FILE *__wrap_tmpfile(void)
++{
++    char template_path[PATH_MAX];
++    int fd;
++    FILE *stream;
++    int n;
++
++    if (!gp_sandbox_ready) {
++        errno = EPERM;
++        return NULL;
++    }
++    n = snprintf(template_path, sizeof(template_path), "%s/.gp-tmp-XXXXXX", gp_sandbox_root);
++    if (n < 0 || n >= (int)sizeof(template_path)) {
++        errno = ENAMETOOLONG;
++        return NULL;
++    }
++    fd = mkstemp(template_path);
++    if (fd < 0)
++        return NULL;
++    (void)unlink(template_path);
++    stream = fdopen(fd, "w+b");
++    if (!stream) {
++        int saved = errno;
++        close(fd);
++        errno = saved;
++    }
++    return stream;
++}
++
++FILE *__real_popen(const char *command, const char *mode);
++int __real_pclose(FILE *stream);
++int __real_system(const char *command);
++
++FILE *__wrap_popen(const char *command, const char *mode)
++{
++    (void)mode;
++    gp_sbx_message("shell pipes are disabled", command);
++    errno = EPERM;
++    return NULL;
++}
++
++int __wrap_pclose(FILE *stream)
++{
++    (void)stream;
++    errno = EPERM;
++    return -1;
++}
++
++int __wrap_system(const char *command)
++{
++    (void)command;
++    gp_sbx_message("shell access is disabled", NULL);
++    errno = EPERM;
++    return -1;
++}
++
++/*
++ * Heap budget.
++ *
++ * Every reference to malloc/calloc/realloc/free from gnuplot's own objects is
++ * redirected here by -Wl,--wrap. A 16-byte header in front of each allocation
++ * carries a magic value and the requested size, so freeing a pointer that was
++ * allocated inside libc (for example by realpath()) is still safe: the magic
++ * does not match and the pointer is handed to the real free().
++ *
++ * When an allocation would cross the budget the wrapper returns NULL without
++ * touching the operating system's memory, so gnuplot reports "out of memory
++ * for ..." through its normal error path instead of dying inside the libc
++ * exit handlers.
++ */
++#define GP_ALLOC_MAGIC ((uint64_t)0x47504C5A414C4C4FULL) /* "GPLZALLO" */
++#define GP_ALLOC_HEADER ((size_t)16)
++
++struct gp_alloc_header {
++    uint64_t magic;
++    uint64_t size;
++};
++
++static size_t gp_alloc_total(size_t size, int *overflow)
++{
++    if (size > SIZE_MAX - GP_ALLOC_HEADER) {
++        *overflow = 1;
++        return 0;
++    }
++    *overflow = 0;
++    return size + GP_ALLOC_HEADER;
++}
++
++static int gp_alloc_reserve(size_t bytes)
++{
++    if (gp_alloc_budget == 0)
++        return 1;
++    if (bytes > gp_alloc_budget || gp_alloc_used > gp_alloc_budget - bytes)
++        return 0;
++    gp_alloc_used += bytes;
++    return 1;
++}
++
++static void gp_alloc_release(size_t bytes)
++{
++    if (bytes <= gp_alloc_used)
++        gp_alloc_used -= bytes;
++    else
++        gp_alloc_used = 0;
++}
++
++void *__real_malloc(size_t size);
++void *__real_calloc(size_t count, size_t size);
++void *__real_realloc(void *ptr, size_t size);
++void __real_free(void *ptr);
++
++void *__wrap_malloc(size_t size)
++{
++    struct gp_alloc_header *hdr;
++    size_t total;
++    int overflow;
++
++    total = gp_alloc_total(size, &overflow);
++    if (overflow) {
++        errno = ENOMEM;
++        return NULL;
++    }
++    if (!gp_alloc_reserve(total)) {
++        errno = ENOMEM;
++        return NULL;
++    }
++    hdr = (struct gp_alloc_header *)__real_malloc(total);
++    if (!hdr) {
++        gp_alloc_release(total);
++        errno = ENOMEM;
++        return NULL;
++    }
++    hdr->magic = GP_ALLOC_MAGIC;
++    hdr->size = (uint64_t)size;
++    return (void *)(hdr + 1);
++}
++
++void *__wrap_calloc(size_t count, size_t size)
++{
++    struct gp_alloc_header *hdr;
++    size_t bytes;
++    size_t total;
++    int overflow;
++
++    if (size != 0 && count > SIZE_MAX / size) {
++        errno = ENOMEM;
++        return NULL;
++    }
++    bytes = count * size;
++    total = gp_alloc_total(bytes, &overflow);
++    if (overflow) {
++        errno = ENOMEM;
++        return NULL;
++    }
++    if (!gp_alloc_reserve(total)) {
++        errno = ENOMEM;
++        return NULL;
++    }
++    hdr = (struct gp_alloc_header *)__real_calloc(1, total);
++    if (!hdr) {
++        gp_alloc_release(total);
++        errno = ENOMEM;
++        return NULL;
++    }
++    hdr->magic = GP_ALLOC_MAGIC;
++    hdr->size = (uint64_t)bytes;
++    return (void *)(hdr + 1);
++}
++
++void __wrap_free(void *ptr)
++{
++    struct gp_alloc_header *hdr;
++
++    if (!ptr)
++        return;
++    hdr = ((struct gp_alloc_header *)ptr) - 1;
++    if (hdr->magic == GP_ALLOC_MAGIC) {
++        size_t total = (size_t)hdr->size + GP_ALLOC_HEADER;
++        hdr->magic = 0;
++        gp_alloc_release(total);
++        __real_free(hdr);
++    } else {
++        __real_free(ptr);
++    }
++}
++
++void *__wrap_realloc(void *ptr, size_t size)
++{
++    struct gp_alloc_header *hdr;
++    struct gp_alloc_header *resized;
++    size_t old_total;
++    size_t new_total;
++    int overflow;
++
++    if (!ptr)
++        return __wrap_malloc(size);
++    hdr = ((struct gp_alloc_header *)ptr) - 1;
++    if (hdr->magic != GP_ALLOC_MAGIC) {
++        /* Allocated by libc, not budgeted; keep normal realloc semantics. */
++        return __real_realloc(ptr, size);
++    }
++    if (size == 0) {
++        __wrap_free(ptr);
++        return NULL;
++    }
++    new_total = gp_alloc_total(size, &overflow);
++    if (overflow) {
++        errno = ENOMEM;
++        return NULL;
++    }
++    old_total = (size_t)hdr->size + GP_ALLOC_HEADER;
++    if (gp_alloc_budget != 0) {
++        size_t without_old = gp_alloc_used > old_total ? gp_alloc_used - old_total : 0;
++        if (without_old > gp_alloc_budget || new_total > gp_alloc_budget - without_old) {
++            errno = ENOMEM;
++            return NULL;
++        }
++    }
++    resized = (struct gp_alloc_header *)__real_realloc(hdr, new_total);
++    if (!resized) {
++        errno = ENOMEM;
++        return NULL;
++    }
++    gp_alloc_release(old_total);
++    gp_alloc_reserve(new_total);
++    resized->magic = GP_ALLOC_MAGIC;
++    resized->size = (uint64_t)size;
++    return (void *)(resized + 1);
++}
+diff --git a/src/sandbox.h b/src/sandbox.h
+new file mode 100644
+index 0000000..4d12ec3
+--- /dev/null
++++ b/src/sandbox.h
+@@ -0,0 +1,15 @@
++/*
++ * GNUPLATZ sandbox for gnuplot.
++ *
++ * This is a GNUPLATZ modification of gnuplot 6.0.5. It is linked with
++ * -Wl,--wrap=fopen -Wl,--wrap=tmpfile -Wl,--wrap=popen -Wl,--wrap=pclose
++ * -Wl,--wrap=system -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc
++ * -Wl,--wrap=free. The constructor below fails closed unless it can enter
++ * the per-run directory, apply resource limits and install a seccomp filter.
++ */
++#ifndef GNUPLATZ_SANDBOX_H
++#define GNUPLATZ_SANDBOX_H
++
++#define GNUPLATZ_SANDBOX_BUILD "GNUPLATZ sandbox build 2"
++
++#endif /* GNUPLATZ_SANDBOX_H */
+diff --git a/src/show.c b/src/show.c
+index 053fbb3..0d690a1 100644
+--- a/src/show.c
++++ b/src/show.c
+@@ -1141,7 +1141,10 @@ show_version(FILE *fp)
+ 	    p,			/* type "help" */
+ 	    p 			/* type "help seeking-assistance" */
+ 	    );
+-
++    fprintf(fp, "%s\t%s (SVG-only; filesystem, process and network sandbox)\n",
++	    p, gnuplot_gnuplatz_build);
++    fprintf(fp, "%s\tGNUPLATZ modified version contact: https://github.com/Kashyap-Roy/gnuplatz\n",
++	    p);
+ 
+     /* show version long */
+     if (almost_equals(c_token, "l$ong")) {
+diff --git a/src/term.h b/src/term.h
+index 273ddf6..e723af8 100644
+--- a/src/term.h
++++ b/src/term.h
+@@ -76,7 +76,7 @@
+  * to define the macro and list desired terminals in this section.
+  * Sample configuration for a Unix workstation
+  */
+-#ifdef SHORT_TERMLIST
++#if 0 /* GNUPLATZ: SHORT_TERMLIST sample disabled */
+ # include "dumb.trm"		/* dumb terminal */
+ 
+ # ifdef POSTSCRIPT_DRIVER
+@@ -95,7 +95,7 @@
+ # ifdef _WIN32
+ #  include "win.trm"		/* MS-Windows */
+ # endif
+-#else /* include all applicable terminals not commented out */
++#elif 0 /* GNUPLATZ: all non-SVG terminal drivers are deliberately excluded */
+ 
+ /****************************************************************************/
+ /* Platform dependent part                                                  */
+@@ -409,3 +409,6 @@
+ #endif
+ 
+ #endif /* !SHORT_TERMLIST */
++
++/* GNUPLATZ: the only selectable terminal driver is SVG. */
++#include "svg.trm"
+diff --git a/src/version.c b/src/version.c
+index cdd2ae3..0a50fc5 100644
+--- a/src/version.c
++++ b/src/version.c
+@@ -31,6 +31,7 @@
+ ]*/
+ 
+ #include "version.h"
++#include "sandbox.h"
+ 
+ #include "syscfg.h"		/* for FAQ_LOCATION */
+ 
+@@ -44,6 +45,7 @@ const char gnuplot_patchlevel[] = "5";
+ const char gnuplot_date[] = "2026-07-28 ";
+ #endif
+ const char gnuplot_copyright[] = "Copyright (C) 1986-1993, 1998, 2004, 2007-2026";
++const char gnuplot_gnuplatz_build[] = GNUPLATZ_SANDBOX_BUILD;
+ 
+ const char faq_location[] = FAQ_LOCATION;
+ 
+diff --git a/src/version.h b/src/version.h
+index fa1e95a..a18e91a 100644
+--- a/src/version.h
++++ b/src/version.h
+@@ -40,6 +40,7 @@ extern const char gnuplot_version[];
+ extern const char gnuplot_patchlevel[];
+ extern const char gnuplot_date[];
+ extern const char gnuplot_copyright[];
++extern const char gnuplot_gnuplatz_build[];
+ extern const char faq_location[];
+ extern const char bug_email[];
+ extern const char help_email[];
+diff --git a/term/svg.trm b/term/svg.trm
+index b4da044..e94ebcf 100644
+--- a/term/svg.trm
++++ b/term/svg.trm
+@@ -2324,6 +2324,8 @@ TERM_TABLE_END (svg_driver)
+ #undef LAST_TERM
+ #define LAST_TERM svg_driver
+ 
++/* GNUPLATZ: the DomTerm alias is disabled; only "svg" is selectable. */
++#if 0
+ TERM_TABLE_START (domterm_driver)
+     "domterm", "DomTerm terminal emulator with embedded SVG",
+     0 /* xmax */ , 0 /* ymax */ , 0 /* vchar */ , 0 /* hchar */ ,
+@@ -2355,8 +2357,7 @@ TERM_TABLE_START (domterm_driver)
+    , SVG_dashtype	/* Version 5 dashtype support */
+ TERM_TABLE_END (domterm_driver)
+ 
+-#undef LAST_TERM
+-#define LAST_TERM domterm_driver
++#endif /* GNUPLATZ: domterm disabled */
+ 
+ #endif /* TERM_TABLE */
+ #endif /* TERM_PROTO_ONLY */
