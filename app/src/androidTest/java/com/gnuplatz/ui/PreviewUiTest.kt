@@ -1,7 +1,10 @@
 package com.gnuplatz.ui
 
-import androidx.compose.material3.SnackbarHostState
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.assertIsEnabled
@@ -14,8 +17,10 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.pinch
 import androidx.compose.ui.test.swipeLeft
+import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.gnuplatz.engine.PlotResult
+import com.gnuplatz.ui.playground.GraphPreviewPane
 import com.gnuplatz.ui.theme.GnuplatzTheme
 import org.junit.Assert.assertFalse
 import org.junit.Before
@@ -51,20 +56,18 @@ class PreviewUiTest {
     fun showPreview() {
         compose.setContent {
             GnuplatzTheme(darkTheme = false) {
-                EngineDemoScreen(
-                    state = EngineUiState(
+                Box(modifier = Modifier.fillMaxSize().padding(12.dp)) {
+                    GraphPreviewPane(
                         result = PlotResult.Success(
                             svg = sampleSvg,
                             elapsedMs = 42L,
                             warnings = emptyList(),
                         ),
-                    ),
-                    snackbarHostState = remember { SnackbarHostState() },
-                    onScriptChange = {},
-                    onRun = {},
-                    onResetSample = {},
-                    onExportPng = {},
-                )
+                        running = false,
+                        onExportPng = {},
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
             }
         }
     }
@@ -92,6 +95,7 @@ class PreviewUiTest {
 
         // A two-finger spread triples the zoom scale (distance 160 -> 480 px).
         pinchOpen()
+        compose.waitForIdle()
         compose.onNodeWithText("1.0×").assertDoesNotExist()
         compose.onNodeWithContentDescription("Reset zoom").assertIsEnabled()
 

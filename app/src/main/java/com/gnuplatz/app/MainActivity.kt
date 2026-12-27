@@ -4,7 +4,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import com.gnuplatz.ui.EngineDemoRoute
+import com.gnuplatz.ui.GnuplatzApp
 import com.gnuplatz.ui.theme.GnuplatzTheme
 
 class MainActivity : ComponentActivity() {
@@ -13,7 +13,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             GnuplatzTheme {
-                EngineDemoRoute()
+                GnuplatzApp()
             }
         }
     }

@@ -1,50 +1,84 @@
 # GNUPLATZ
 
 GNUPLATZ is an Android app for learning, practising and competing in gnuplot.
-The project is being built in phases. **Phase 1 — the gnuplot engine — is
-implemented in this repository. Phases 2–6 have not been started yet.**
+The project is being built in phases. **Phase 1 (the gnuplot engine) and Phase 2
+(the Playground) are implemented in this repository. Phases 3-6 have not been
+started yet.**
 
-Phase 1 delivers a real, modified gnuplot 6.0.5 cross-compiled for Android
-(`arm64-v8a` and `x86_64`), a sandboxed on-device engine API, SVG preview with
-zoom/pan, PNG export, a small demo screen used for verification, the required
-licences and tests.
+Phase 2 turns the Phase 1 engine demo into a complete offline script
+playground: a syntax-highlighted editor with undo/redo, built-in examples and
+syntax reference, data-file management, per-run canvas/time options, run
+history, a Room-backed saved-script library, draft persistence, dirty-change
+confirmations, and the zoomable SVG preview with PNG export.
 
-![GNUPLATZ demo, light theme](docs/proof/shot-light-run.png)
+| Light theme | Dark theme |
+| --- | --- |
+| ![Playground, light theme](docs/proof/phase2-playground-light.png) | ![Playground, dark theme](docs/proof/phase2-playground-dark.png) |
 
-## What is in this phase
+## What is in Phase 2
 
-- **Engine:** gnuplot 6.0.5 patched as `GNUPLATZ sandbox build 2`, built with
-  the Android NDK LLVM toolchain as a PIE executable shipped as
-  `libgnuplot.so`, with 16 KiB-aligned LOAD segments.
-- **Kotlin API:** `GnuplotEngine` / `AndroidGnuplotEngine` run gnuplot in a
-  fresh private directory per request and return an SVG `PlotResult.Success`
-  or a typed `EngineError`.
-- **Sandbox:** pre-`main()` constructor applies rlimits, a heap budget, a
-  seccomp-BPF deny filter and link-wrapped file/process functions; the parent
-  enforces wall-clock time, log size, SVG size and fail-closed sandbox checks.
-- **SVG preview and export:** AndroidSVG renders the vector preview with pinch
-  zoom (1×–8×), pan and reset. Export rasterizes the same SVG to a 1600 px-wide
-  white-background PNG and writes it through Android's Storage Access Framework.
-- **Terminal set:** only the `svg` terminal is compiled in.
-- **Licences:** gnuplot licence, modification notice and patch, AndroidSVG
-  Apache-2.0 notice, and third-party notices are packaged in the APK assets.
-- **Tests:** JVM unit tests, instrumented tests against the real engine, a
-  Compose gesture test and an end-to-end Run → PNG export test.
-
-Phase 1 is the engine only. A full playground, accounts, learn mode, graph
-matching, competitions and the updater belong to later phases.
+- **Playground tab:** monospace script editor with gnuplot syntax colouring,
+  error-line highlighting, line count, dirty/saved status, and coalescing
+  undo/redo stack. The toolbar opens Examples, Data files and Run options, and
+  the Run button executes the script with the packaged engine.
+- **Examples:** 16 curated, ready-to-run scripts in six categories (Basics,
+  Styling, Data, Math, 3D, Multiplot). Four examples include data files.
+  Every example is executed on the real packaged engine by an instrumented
+  test.
+- **Syntax tab:** 29 reference cards in seven categories (Plotting, Styling,
+  Axes & labels, Data, Math & stats, 3D, Layout). **Insert** adds the snippet at
+  the editor cursor as one undo step and returns to the Playground.
+- **Data files:** add, edit, rename and delete text data files with live UTF-8
+  size accounting. Names and the 2 MiB total budget use the same rules as the
+  engine; reserved names (`out.svg`, `script.gp`) and case-insensitive
+  duplicates are rejected. Files are copied only into that run's private
+  sandbox directory.
+- **Run options:** canvas presets Standard (800 x 600), Wide (1200 x 675),
+  Square (800 x 800) and Tall (720 x 960), plus wall-clock limits of 3, 5 or
+  10 seconds. Memory, stack, output, log and data limits stay fixed at their
+  Phase 1 values.
+- **Run history:** the last 20 runs of the session, with success/failure,
+  timestamp, canvas, timeout and outcome. Restoring reloads the script, data
+  files and options (after a confirmation when the draft is dirty) without
+  keeping the old SVG.
+- **Library tab:** saved scripts and their data files stored locally in Room
+  (`gnuplatz.db`). Open, rename (validated title) and delete with confirmation.
+  Save writes back to the open library entry; Save as creates a new entry.
+- **Draft persistence:** title, script, data files, run options, open library
+  id, cursor and dirty baseline are written to private preferences after a
+  short debounce and flushed when the activity stops, so process death does not
+  lose unsaved work.
+- **Dirty-change safeguards:** opening an example or saved script, starting a
+  new script, or restoring history while the draft has unsaved edits asks for
+  confirmation first.
+- **Preview:** pinch zoom (1x-8x), drag pan with clamping, reset zoom, warning
+  details, typed engine errors with optional raw output, stale-preview badge,
+  and PNG export through Android's Storage Access Framework at 1600 px wide
+  (1600 x 1200 for the default canvas).
+- **Preserved Phase 1 guarantees:** the patched gnuplot 6.0.5 binaries, sandbox
+  and engine are unchanged. Scripts still run only from the extracted
+  `nativeLibraryDir/libgnuplot.so` in a fresh private directory that is deleted
+  afterwards; output is SVG-only and PNG is rasterised in-app with AndroidSVG.
 
 ## Repository layout
 
 ```
 app/src/main/java/com/gnuplatz/
+  app/          MainActivity, GnuplatzApplication
   engine/       AndroidGnuplotEngine, EngineErrorMapper, EngineModels
   svg/          SvgRasterizer (AndroidSVG preview + PNG)
-  ui/           EngineDemoScreen, EngineDemoViewModel, ZoomableSvg, theme
-  app/          MainActivity, GnuplatzApplication
+  data/         Room database/DAO/repository, DataFile rules + codec,
+                draft store, RunOptions, ScriptTitleRules
+  content/      BuiltInExamples (16), GnuplotReference (29), STARTER_SCRIPT
+  ui/           GnuplatzApp (bottom tabs + Navigation Compose), theme
+    playground/ PlaygroundScreen/Route, PlaygroundViewModel, ScriptEditor,
+                GnuplotSyntax, EditHistory, GraphPreviewPane, dialogs/sheets
+    examples/   ExamplesScreen
+    reference/  ReferenceScreen (Syntax tab)
+    library/    LibraryScreen + LibraryViewModel
+    components/ ZoomableSvg, ConfirmDialog
 app/src/main/jniLibs/{arm64-v8a,x86_64}/libgnuplot.so   prebuilt engines
-app/src/main/res/                                       manifest resources
-app/src/test/                                           JVM engine tests
+app/src/test/                                           JVM unit tests
 app/src/androidTest/                                    device/emulator tests
 native/
   build-gnuplot.py         direct NDK cross-compile script
@@ -53,8 +87,9 @@ native/
   gnuplot/patches/gnuplatz-sandbox.patch   full diff against gnuplot 6.0.5
 scripts/build-native.ps1   fetch + verify + patch + build + verify (Windows)
 scripts/build-native.sh    same for macOS/Linux
-licenses/                  licence texts and modification notices
-docs/PHASE-1.md            verification record, hashes and test results
+licenses/                  licence texts and third-party notices
+docs/PHASE-1.md            engine verification record, hashes, test results
+docs/PHASE-2.md            Playground verification record, test results, proof
 docs/proof/                captured screenshots and exported PNG
 ```
 
@@ -67,10 +102,11 @@ docs/proof/                captured screenshots and exported PNG
   (`30.0.16248370` was used), Python 3, `git`, and an NDK host toolchain.
   The prebuilt `libgnuplot.so` files are committed, so an ordinary app build
   does not need the NDK.
-- An Android device or emulator for instrumented tests. Phase 1 was verified
-  on an API 37 x86_64 emulator (`Medium_Phone_API_37.0`, 1080×2400).
+- An Android device or emulator for instrumented tests. Phases 1 and 2 were
+  verified on an API 37 x86_64 emulator (`Medium_Phone_API_37.0`, 1080 x 2400).
 
-No project-specific Gradle plugin or custom Gradle task is needed.
+No project-specific Gradle plugin or custom Gradle task is needed. KSP is used
+only to generate the Room database code.
 
 ## Quick start
 
@@ -89,70 +125,37 @@ $env:ANDROID_SDK_ROOT = $env:ANDROID_HOME
 ```
 
 On macOS/Linux use `./gradlew --no-daemon assembleDebug` and `adb install -r ...`.
+The build produces `com.gnuplatz.app` version `0.2.0-phase2` (versionCode 2)
+for `arm64-v8a` and `x86_64`.
 
-The Phase 1 screen lets you edit a gnuplot script, press **Run**, inspect the
-result, pinch/drag to zoom and pan, press **Reset zoom**, and export with
-**PNG**. The exporter asks where to save through the system file picker; no
-storage permission is requested.
+## Using the playground
 
-## Rebuilding the native engine
+- **Write and run:** edit the script and press **Run**. Errors appear in the
+  preview panel with the user script line highlighted in the editor; warnings
+  are listed in a dialog.
+- **Examples:** open the **Examples** tab or the Playground's **Examples**
+  button. Choosing an example while the draft is dirty asks before replacing
+  it.
+- **Data files:** use **Data (n)** to add, edit, rename or delete attached text
+  files, then read them by name in gnuplot, for example
+  `plot 'points.dat' using 1:2 with linespoints`.
+- **Run options:** change canvas size and time limit from the options button or
+  the overflow menu. Options belong to the working draft, not to a saved
+  library entry.
+- **Save and library:** the Save icon saves a new script (asks for a title) or
+  writes back to the open library entry. Overflow > **Save as...** always
+  creates a new entry. The **Library** tab can open, rename and delete entries.
+- **History and restore:** Overflow > **Run history** lists this session's runs.
+  **Restore** loads the earlier script, data files and options after a dirty
+  confirmation.
+- **Preview:** pinch to zoom, drag to pan, tap the reset icon to fit, and press
+  **PNG** to save through the system file picker. No storage permission is
+  requested.
 
-The build scripts start from the pinned upstream tarball, verify its SHA-256,
-apply `gnuplatz-sandbox.patch` to a clean gnuplot 6.0.5 tree, cross-compile
-both ABIs and run the ELF checks:
+Draft autosave is local to the app's private storage. The saved-script library
+is local-only; there is no account, sync or network code in Phase 2.
 
-```powershell
-# Windows (downloads the tarball only if third_party\gnuplot-6.0.5.tar.gz is missing)
-.\scripts\build-native.ps1
-```
-
-```bash
-# macOS / Linux
-./scripts/build-native.sh
-```
-
-Expected outputs:
-
-```
-[ok] arm64-v8a: app\src\main\jniLibs\arm64-v8a\libgnuplot.so (1044824 bytes)
-[ok] x86_64: app\src\main\jniLibs\x86_64\libgnuplot.so (1134224 bytes)
-```
-
-Set `ANDROID_NDK_HOME` (or install the NDK under `ANDROID_HOME/ndk`) to select
-the NDK. After rebuilding `libgnuplot.so`, rebuild and reinstall the APK.
-
-## Running the tests
-
-```powershell
-# JVM unit tests (EngineErrorMapper): 13 tests
-.\gradlew.bat --no-daemon testDebugUnitTest
-
-# Instrumented tests on a connected device/emulator: 18 tests
-.\gradlew.bat --no-daemon connectedDebugAndroidTest
-
-# Run one class only, for example the real-engine suite
-.\gradlew.bat --no-daemon connectedDebugAndroidTest `
-  "-Pandroid.testInstrumentationRunnerArguments.class=com.gnuplatz.engine.EngineInstrumentedTest"
-```
-
-The connected suite contains:
-
-- `EngineInstrumentedTest` (16 tests): real gnuplot SVG output, PNG
-  rasterization, script errors with user line numbers, invalid input, 16 KiB
-  output isolation, terminal/output restrictions, runtime/output/memory/log
-  limits, concurrent runs, outside-file blocking, shell blocking, SVG-only
-  build and version metadata.
-- `PreviewUiTest`: Compose pinch zoom, pan pixel check and reset.
-- `EngineDemoFlowTest`: runs the sample with the packaged engine, opens
-  DocumentsUI, saves the PNG through SAF, reads it back and checks it is a
-  1600×1200 PNG.
-
-Instrumented tests clean up their run directories and exported files. On
-Android 17 the suite uses AndroidX Test 1.7.0 / Espresso 3.7.0 / UiAutomator
-2.4.1 because Espresso 3.6.x crashes with `NoSuchMethodException:
-InputManager.getInstance`.
-
-## Engine API
+## Engine API, sandbox and PNG export
 
 ```kotlin
 val engine: GnuplotEngine = AndroidGnuplotEngine(context)
@@ -173,115 +176,139 @@ when (val result = engine.run(request)) {
 
 The engine prepends a fixed managed preamble (UTF-8, `set terminal svg ...`,
 `set output 'out.svg'`) and appends `set output` so every run writes exactly
-`out.svg`. Because the preamble has four lines, script error line numbers are
-mapped back to the caller's script.
+`out.svg`. Script error line numbers are mapped back to the caller's script.
 
 Default limits (`EngineLimits`): 5 s wall time, 256 MiB heap budget, 8 MiB
 stack, 4 MiB SVG output, 32 KiB console log, 256 KiB script, 2 MiB total data
-files, 800×600 SVG canvas, 32 open files. Invalid or oversized input is
-rejected before the process starts.
+files, 800 x 600 SVG canvas (overridable by the Playground presets), 32 open
+files. Invalid or oversized input is rejected before the process starts.
 
-## Sandbox and security model
+The Phase 1 sandbox is unchanged: a pre-`main()` native constructor applies
+rlimits, a heap budget and a seccomp-BPF deny filter; link-wrapped
+`fopen`/`tmpfile`/`popen`/`pclose`/`system` confine reads to the per-run
+directory, allow writes only to `out.svg` and block shell access. The parent
+enforces wall-clock time, log size and SVG size, validates the SVG root, and
+fails closed on any `GNUPLATZ sandbox:` notice. The full security model and
+threat notes are in [`docs/PHASE-1.md`](docs/PHASE-1.md).
 
-The security model has two layers. Native code is trusted in the sense that it
-is the engine, but it is constrained so a gnuplot script cannot escape the run
-directory, start processes, use the network or exhaust the device.
+Because extra output files are blocked by design, a script that asks gnuplot
+to write another file (for example a fit log) fails closed. The included
+least-squares example uses `set fit nologfile` so `fit` runs without writing
+`fit.log`.
 
-1. **Executable location.** The engine only executes
-   `applicationInfo.nativeLibraryDir/libgnuplot.so` after canonicalising it,
-   checking it is a regular executable file in that directory, and refusing
-   paths under writable app data or shared/external storage. The APK is
-   packaged with `android:extractNativeLibs="true"` and legacy JNI packaging so
-   the file is extracted read-only by the platform.
-2. **Per-run directory.** Each run gets a random directory under
-   `cacheDir/gnuplot-runs/`. The parent writes `script.gp` and any relative
-   data files there, starts gnuplot with the directory as cwd, sets
-   `GNUPLATZ_SANDBOX_DIR`, and deletes the directory in `finally`.
-3. **Pre-`main()` native constructor** (`src/sandbox.c`):
-   - enters the supplied run directory, sets `umask(077)`;
-   - disables core dumps (`RLIMIT_CORE=0`);
-   - limits CPU (`RLIMIT_CPU`), file size (`RLIMIT_FSIZE`), stack
-     (`RLIMIT_STACK`) and open files (`RLIMIT_NOFILE=32`);
-   - sets an adaptive `RLIMIT_AS` of current virtual size + heap budget +
-     256 MiB as a fence, because bionic's Scudo allocator keeps a ~10.7 GiB
-     `PROT_NONE` reservation that makes a flat small `RLIMIT_AS` unusable;
-   - charges `malloc`/`calloc`/`realloc`/`free` (link-wrapped with a 16-byte
-     header) against the `GNUPLATZ_MEMORY_BYTES` budget so an over-budget
-     allocation returns `NULL` and gnuplot reports `out of memory`;
-   - installs a seccomp-BPF filter with `no_new_privs` that returns `EPERM`
-     for `execve/execveat`, `fork/vfork/clone/clone3`, socket and networking
-     calls, mounts/namespaces/`chroot`, tracing/`process_vm_*`, kernel module
-     and `kexec` calls, `bpf`, `perf_event_open`, `userfaultfd`, io_uring,
-     keyrings and credential-changing calls. Foreign syscall ABIs are killed.
-4. **Link-time interposition** (`-Wl,--wrap=...`): `fopen`, `tmpfile`, `popen`,
-   `pclose` and `system` are wrapped. Reads are allowed only inside the run
-   directory after `realpath()` resolution (symlinks out are refused; missing
-   out-of-root files keep `ENOENT` without confirming existence). Writes are
-   allowed only to `out.svg`; `tmpfile()` creates an unlinked anonymous file
-   in the run directory; every shell/pipe call fails with `EPERM` and logs a
-   `GNUPLATZ sandbox:` notice.
-5. **Build-time reductions.** `config-android.h` removes pipes, `popen`,
-   `fork`, plugins, external functions, Lua, libz, readline history and GUI
-   toolkits. `term.h` and `svg.trm` compile only the SVG terminal.
-6. **Parent enforcement.** The Kotlin engine kills the process on wall-clock
-   timeout (5 s default) or when console output exceeds the log cap, checks the
-   output file before reading it (cap + SVG root check), and maps failures to
-   `EngineErrorKind`. Any sandbox notice in the log (blocked read/write,
-   pipe/shell request, `system()` warning) fails the run as `SANDBOX` even if
-   gnuplot exited 0 and produced an SVG (fail-closed).
-7. **Android-specific privilege check.** Upstream gnuplot calls
-   `setuid(getuid())` at startup. Android's zygote seccomp policy rejects that
-   even as a same-UID no-op, so the check is compiled only for non-Android
-   Linux and the syscall is denied in the sandbox filter.
+SVG preview and PNG export both use AndroidSVG 1.4. The preview draws the
+vector graph with zoom 1x-8x, clamped pan and reset. **PNG** rasterises the
+same SVG at 1600 px wide (aspect ratio preserved, white background) and writes
+it through `ActivityResultContracts.CreateDocument("image/png")`; the app
+writes only the bytes it generated. The default 800 x 600 graph exports at
+1600 x 1200.
 
-This is a defence-in-depth sandbox for running gnuplot scripts, not a
-virtual-machine or formally verified exploit boundary. The seccomp filter is a
-deny-list over the socket/process/mount families; unlisted syscalls are
-allowed. It has been tested with the behavioural suite above, not with an
-adversarial exploit corpus.
+## Running the tests
 
-## SVG rendering and PNG export
+```powershell
+# JVM unit tests: 32 tests
+.\gradlew.bat --no-daemon testDebugUnitTest
 
-The preview and the exported PNG both use the same AndroidSVG 1.4 renderer.
-The preview is drawn as a vector picture on a Compose canvas and supports
-pinch zoom from 1× to 8×, pan with clamping, and reset. **PNG** rasterises the
-SVG at 1600 px wide (aspect ratio preserved, white background, PNG at quality
-100) and launches `ActivityResultContracts.CreateDocument("image/png")` with
-the default name `gnuplatz-graph.png`. The user chooses the destination; the
-app writes only the bytes it generated. The default 800×600 graph therefore
-exports at 1600×1200.
+# Instrumented tests on a connected device/emulator: 26 tests
+.\gradlew.bat --no-daemon connectedDebugAndroidTest
+
+# Run one class only, for example the real-engine suite
+.\gradlew.bat --no-daemon connectedDebugAndroidTest `
+  "-Pandroid.testInstrumentationRunnerArguments.class=com.gnuplatz.engine.EngineInstrumentedTest"
+```
+
+JVM tests (32):
+
+- `EngineErrorMapperTest` (13): typed engine errors, line-number mapping,
+  warnings and sandbox notices.
+- `PlaygroundLogicTest` (13): data-file name/size rules, UTF-8 budgets, JSON
+  codec, run options to engine limits, title validation, undo/redo coalescing,
+  bounds and barriers, example/reference catalogue invariants.
+- `GnuplotSyntaxTest` (6): comments, strings/escapes, numbers, commands,
+  keywords/functions, token ordering and line spans.
+
+Instrumented tests (26, on the API 37 x86_64 AVD):
+
+- `EngineInstrumentedTest` (16): unchanged Phase 1 engine and sandbox suite.
+- `PreviewUiTest` (1): Compose pinch zoom, pan pixel check and reset.
+- `EngineDemoFlowTest` (1): open the damped-oscillation example, apply run
+  options, run with the packaged engine, export PNG through DocumentsUI, read
+  it back and verify a 1600 x 1200 PNG.
+- `BuiltInExamplesInstrumentedTest` (1): runs all 16 built-in examples on the
+  real engine and checks valid SVG and run-directory cleanup.
+- `ScriptRepositoryInstrumentedTest` (1): Room create/update/rename/delete and
+  observe ordering round-trip.
+- `PlaygroundViewModelInstrumentedTest` (1): edit/undo/redo, snippet insert,
+  data-file validation, run options and run, stale preview, save-as, history
+  restore, draft persistence and restore into a fresh ViewModel.
+- `PlaygroundUiFlowTest` (5): save/rename/open/delete through the Library tab,
+  add/edit/run with a data file, dirty confirmation before opening an example,
+  run history restore, and syntax snippet insertion at the cursor.
+
+Instrumented tests clean up run directories, exported files, saved test
+scripts and draft preferences. On Android 17 the suite uses AndroidX Test 1.7.0
+/ Espresso 3.7.0 / UiAutomator 2.4.1 because Espresso 3.6.x crashes with
+`NoSuchMethodException: InputManager.getInstance`.
+
+## Rebuilding the native engine
+
+Phase 2 did not change the native engine. The scripts remain available for
+reproducibility:
+
+```powershell
+# Windows (downloads the tarball only if third_party\gnuplot-6.0.5.tar.gz is missing)
+.\scripts\build-native.ps1
+```
+
+```bash
+# macOS / Linux
+./scripts/build-native.sh
+```
+
+Expected hashes:
+
+```
+[ok] arm64-v8a: ... sha256 e61b19d841a62f175269ac17750932c7ec16e255ca22cc4b68b690f454304355, 1044824 bytes
+[ok] x86_64:    ... sha256 e4288d793f5c71c28cc0fdbf0a20a50c25c61e71962a3c487f94a1c3a3bcdaec, 1134224 bytes
+```
+
+Set `ANDROID_NDK_HOME` (or install the NDK under `ANDROID_HOME/ndk`) to select
+the NDK. After rebuilding `libgnuplot.so`, rebuild and reinstall the APK.
 
 ## Licences
 
 See [`licenses/THIRD_PARTY_NOTICES.md`](licenses/THIRD_PARTY_NOTICES.md) and
-[`licenses/GNUPLOT-MODIFICATIONS.md`](licenses/GNUPLOT-MODIFICATIONS.md).
-gnuplot 6.0.5 is modified; the full corresponding source patch is
-[`native/gnuplot/patches/gnuplatz-sandbox.patch`](native/gnuplot/patches/gnuplatz-sandbox.patch)
-and is included in the APK under `assets/gnuplatz-sandbox.patch`. The gnuplot
-licence, modification notice, AndroidSVG notice and Apache-2.0 text are in
-`licenses/` and in APK assets.
+[`licenses/GNUPLOT-MODIFICATIONS.md`](licenses/GNUPLOT-MODIFICATIONS.md). The
+licence texts and gnuplot source patch are packaged into the APK under
+`assets/`. gnuplot 6.0.5 is modified; the full corresponding source patch is
+[`native/gnuplot/patches/gnuplatz-sandbox.patch`](native/gnuplot/patches/gnuplatz-sandbox.patch).
+Room and Navigation Compose are used under Apache License 2.0.
 
-## Phase 1 verification and current limitations
+## Phase 2 verification and current limitations
 
-The complete record is in [`docs/PHASE-1.md`](docs/PHASE-1.md). Summary:
+The complete record is in [`docs/PHASE-2.md`](docs/PHASE-2.md). Summary:
 
-- 13/13 JVM unit tests pass; 18/18 instrumented tests pass on the API 37
-  x86_64 emulator.
-- Both `libgnuplot.so` files are ELF64 PIE with three LOAD segments aligned to
-  `0x4000` and only `libc.so`, `libm.so`, `libdl.so` as `NEEDED`.
-- The debug APK contains both engine ABIs and the licence/patch assets;
-  merged manifest has `extractNativeLibs="true"`, `minSdk=26`, `targetSdk=35`.
+- 32/32 JVM tests and 26/26 instrumented tests pass on the API 37 x86_64
+  emulator.
+- The native engines are unchanged from Phase 1 and still pass the 16-test
+  engine/sandbox suite and ELF verification.
+- The debug APK contains both engine ABIs, the licence/patch assets and the
+  Room/Navigation libraries, with no network or storage permissions.
+- **Local only:** accounts, Firebase Auth/Firestore, backend/Cloud Run, graph
+  matching + learn panel, competitions and the updater are later phases and
+  are not implemented.
+- **Session-only history:** run history is kept in memory for the current
+  session (maximum 20 runs) and never stores SVG output. Drafts persist across
+  process death, but saved scripts store only title, script and data files, not
+  run options.
 - **Not executed on arm64 hardware/16 KiB devices.** `arm64-v8a` is compiled,
-  reproducible from the clean patched tree and statically verified, but only
-  `x86_64` was run (on the emulator).
-- **Server-side sandbox / Cloud Run backend is deferred.** Phase 1 covers the
-  on-device sandbox. The development environment has no Docker CLI, so the
-  isolated per-request Cloud Run gnuplot service will be implemented and
-  verified in the backend phase.
-- **Release signing is not configured.** Phase 1 is verified with debug builds.
+  reproducible from the clean patched tree and statically verified; only
+  `x86_64` was run on the emulator. Android 8.0 (API 26) was not separately
+  tested.
+- **Release signing is not configured.** Phase 2 is verified with debug builds.
 - **32-bit ABIs are not supported.** Gradle filters packaging to `arm64-v8a`
-  and `x86_64`; gnuplot itself requires 64-bit.
-- **SVG is the only output terminal.** Scripts cannot select other terminals;
-  PNG is produced by rasterising the SVG in the app.
-- **Phases 2–6 are not started** (playground, accounts/sync, matching/learn,
-  competitions, updater/releases).
+  and `x86_64`.
+- **SVG is the only output terminal,** and extra file writes are blocked by the
+  sandbox; PNG is produced by rasterising the SVG in the app.
+- **No adversarial security audit** and **server-side Cloud Run sandbox
+  deferred**, as recorded in Phase 1.

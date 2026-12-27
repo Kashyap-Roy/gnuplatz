@@ -4,17 +4,20 @@ import android.graphics.BitmapFactory
 import android.os.ParcelFileDescriptor
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.UiDevice
-import androidx.lifecycle.Lifecycle
 import androidx.test.uiautomator.Until
+import androidx.lifecycle.Lifecycle
 import com.gnuplatz.app.MainActivity
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -26,8 +29,10 @@ import org.junit.runner.RunWith
 import java.io.ByteArrayOutputStream
 
 /**
- * End-to-end UI test on the real MainActivity: run the sample script with the
- * packaged gnuplot, then export the PNG through the system DocumentsUI picker.
+ * End-to-end UI test on the real MainActivity: load the damped-oscillation
+ * example from the Examples tab, reset run options to the standard canvas, run
+ * it with the packaged gnuplot, then export the PNG through the system
+ * DocumentsUI picker.
  *
  * The test gives the document a unique file name in the picker so a file left
  * by an earlier run can never satisfy (or block) the save. DocumentsUI owns the
@@ -75,9 +80,31 @@ class EngineDemoFlowTest {
 
     @OptIn(ExperimentalTestApi::class)
     @Test
-    fun runSampleThenExportPngThroughDocumentsUi() {
-        compose.onNodeWithText("Run").performClick()
-        compose.waitUntilAtLeastOneExists(hasContentDescription(previewDescription), timeoutMillis = 20_000L)
+    fun runExampleThenExportPngThroughDocumentsUi() {
+        compose.waitUntilAtLeastOneExists(hasTestTag("nav-examples"), timeoutMillis = 10_000L)
+        compose.onNodeWithTag("nav-examples").performClick()
+        compose.waitUntilAtLeastOneExists(hasTestTag("open-example-damped-oscillation"), timeoutMillis = 10_000L)
+        compose.onNodeWithTag("open-example-damped-oscillation").performClick()
+        compose.waitForIdle()
+        if (compose.onAllNodesWithTag("confirm-open-example").fetchSemanticsNodes().isNotEmpty()) {
+            compose.onNodeWithTag("confirm-open-example").performClick()
+        }
+        compose.waitUntilAtLeastOneExists(hasTestTag("script-editor"), timeoutMillis = 10_000L)
+
+        // Pin the canvas and time limit so a persisted draft from an earlier
+        // test cannot change the expected PNG dimensions.
+        compose.onNodeWithTag("run-options-button").performClick()
+        compose.waitUntilAtLeastOneExists(hasText("Standard · 800 × 600"), timeoutMillis = 5_000L)
+        compose.onNodeWithText("Standard · 800 × 600").performClick()
+        compose.onNodeWithText("5 s").performClick()
+        compose.onNodeWithTag("options-apply").performClick()
+        compose.waitForIdle()
+
+        compose.onNodeWithTag("run-button").performClick()
+        compose.waitUntilAtLeastOneExists(
+            hasContentDescription(previewDescription),
+            timeoutMillis = 20_000L,
+        )
         compose.onNodeWithContentDescription(previewDescription).assertExists()
         compose.onNodeWithText("PNG").assertExists()
 
