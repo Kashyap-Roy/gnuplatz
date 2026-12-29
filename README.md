@@ -6,11 +6,14 @@ The project is being built in phases. **Phase 1 (the gnuplot engine) and Phase 2
 started yet.**
 
 Phase 2 turns the Phase 1 engine demo into a complete offline script
-playground: a syntax-highlighted editor with undo/redo, built-in examples and
-syntax reference, data-file management, per-run canvas/time options, run
+playground: a syntax-highlighted editor with undo/redo, quick-insert keys, an
+offline AI Write template helper, built-in examples and syntax reference,
+data-file management with one-tap plotting, per-run canvas/time options, run
 history, a Room-backed saved-script library, draft persistence, dirty-change
-confirmations, and a separate Graph tab whose pan, zoom and 3D rotation rerun
-gnuplot with new ranges or view angles, plus PNG export.
+confirmations, and a separate Graph tab whose pan, zoom, 3D rotation, grid
+toggle, crosshair inspect and PNG export all stay backed by real gnuplot runs.
+A persisted dark/light mode toggle is available from every top bar, and graph
+rendering is theme-aware.
 
 | Light theme | Dark theme |
 | --- | --- |
@@ -28,9 +31,11 @@ gnuplot with new ranges or view angles, plus PNG export.
 
 - **Playground tab:** a script-only monospace editor with gnuplot syntax
   colouring, error-line highlighting, line count, dirty/saved status, and
-  coalescing undo/redo stack. The toolbar opens Examples, Data files and Run
-  options, and the Run button executes the script with the packaged engine and
-  opens the Graph tab.
+  coalescing undo/redo stack. Quick-key chips insert common commands at the
+  cursor, and **AI Write** (offline template matching with no network) turns a
+  short prompt into an engine-tested example script as one undo step. The
+  toolbar opens Examples, Data files and Run options, and the Run button
+  executes the script with the packaged engine and opens the Graph tab.
 - **Examples:** 16 curated, ready-to-run scripts in six categories (Basics,
   Styling, Data, Math, 3D, Multiplot). Four examples include data files.
   Every example is executed on the real packaged engine by an instrumented
@@ -42,11 +47,12 @@ gnuplot with new ranges or view angles, plus PNG export.
   size accounting. Names and the 2 MiB total budget use the same rules as the
   engine; reserved names (`out.svg`, `script.gp`) and case-insensitive
   duplicates are rejected. Files are copied only into that run's private
-  sandbox directory.
+  sandbox directory. Each file also has a **Plot** button that loads it as a
+  safe `plot 'name'` script, runs it and opens the Graph tab.
 - **Run options:** canvas presets Standard (800 x 600), Wide (1200 x 675),
-  Square (800 x 800) and Tall (720 x 960), plus wall-clock limits of 3, 5 or
-  10 seconds. Memory, stack, output, log and data limits stay fixed at their
-  Phase 1 values.
+  Square (800 x 800) and Tall (720 x 960, the default so fresh graphs fill the
+  phone Graph tab), plus wall-clock limits of 3, 5 or 10 seconds. Memory, stack,
+  output, log and data limits stay fixed at their Phase 1 values.
 - **Run history:** the last 20 runs of the session, with success/failure,
   timestamp, canvas, timeout and outcome. Restoring reloads the script, data
   files and options (after a confirmation when the draft is dirty) without
@@ -69,15 +75,25 @@ gnuplot with new ranges or view angles, plus PNG export.
   explicit `set xrange`/`yrange` or inline `plot [-3:3]` ranges are overridden
   for the navigation rerun. On 3D surfaces a drag rotates
   `GPVAL_VIEW_ROT_X`/`ROT_Z`, while pinch or +/− zoom the x/y/z volume;
-  `set view map` contour graphs pan and zoom in 2D. Reset restores the first
-  run's view. Navigation reruns keep the previous graph visible while updating,
-  never add run history entries, reject concurrent runs, and report failures
-  without replacing the old graph. Multiplot and scripts with more than one
-  plot command are non-navigable and keep the fitted static view with controls
-  disabled. The panel also shows live axis/view ranges, an "Earlier run" stale
-  badge, warning details, typed engine errors with optional raw output, and PNG
-  export through Android's Storage Access Framework at 1600 px wide (1600 x 1200
-  for the default canvas).
+  `set view map` contour graphs pan and zoom in 2D. Navigation reruns keep the
+  previous graph visible while updating, never add run history entries, reject
+  concurrent runs, and report failures without replacing the old graph.
+  Multiplot and scripts with more than one plot command are non-navigable and
+  keep the fitted static view with controls disabled.
+  The panel's toolbar provides **Grid On/Off** (re-renders with theme-styled
+  `set grid`/`unset grid`), **Inspect** (tap the graph for a crosshair and
+  axis-aware x/y readout including log axes), **Reset** and **Save PNG**;
+  double-tap also resets. A zoom-factor badge, live range label, series legend
+  chips, metadata footer (`2D CARTESIAN · 2 series · 103 ms`) and an
+  "Earlier run" stale hint keep the current view legible. PNG export uses
+  Android's Storage Access Framework at
+  1600 px wide with aspect ratio preserved (1600 x 1200 for the Standard 800 x
+  600 canvas). Graph output re-renders in dark mode with a navy terminal
+  background and dark-safe series/border/text colours; the theme choice is
+  persisted in private preferences.
+- **Themes:** light and dark Material 3 schemes with a top-bar toggle on every
+  tab. The toggle directly switches dark/light and persists the choice; the
+  Graph tab reruns gnuplot to match the selected theme.
 - **Preserved Phase 1 guarantees:** the patched gnuplot 6.0.5 binaries and
   sandbox are unchanged. Scripts still run only from the extracted
   `nativeLibraryDir/libgnuplot.so` in a fresh private directory that is deleted
@@ -93,11 +109,13 @@ app/src/main/java/com/gnuplatz/
   svg/          SvgRasterizer (AndroidSVG preview + PNG)
   data/         Room database/DAO/repository, DataFile rules + codec,
                 draft store, RunOptions, ScriptTitleRules
-  content/      BuiltInExamples (16), GnuplotReference (29), STARTER_SCRIPT
+  content/      BuiltInExamples (16), GnuplotReference (29),
+                OfflineAiWriter, STARTER_SCRIPT
   ui/           GnuplatzApp (bottom tabs + Navigation Compose), theme
     playground/ PlaygroundScreen/Route, GraphScreen/Route,
                 PlaygroundViewModel, GraphPreviewPane, GraphNavigator,
-                ScriptEditor, GnuplotSyntax, EditHistory, dialogs/sheets
+                PlotSeriesParser, AiWriteSheet, ScriptEditor, GnuplotSyntax,
+                EditHistory, dialogs/sheets
     examples/   ExamplesScreen
     reference/  ReferenceScreen (Syntax tab)
     library/    LibraryScreen + LibraryViewModel
@@ -162,9 +180,13 @@ for `arm64-v8a` and `x86_64`.
 - **Examples:** open the **Examples** tab or the Playground's **Examples**
   button. Choosing an example while the draft is dirty asks before replacing
   it.
-- **Data files:** use **Data (n)** to add, edit, rename or delete attached text
-  files, then read them by name in gnuplot, for example
+- **Data files:** use **Data (n)** to add, edit, rename, delete or **Plot**
+  attached text files; read them by name in gnuplot, for example
   `plot 'points.dat' using 1:2 with linespoints`.
+- **Quick keys / AI Write:** tap a quick-key chip to insert a common command at
+  the cursor. Tap the sparkle button (or Overflow > **AI Write (offline)**) and
+  describe a graph; the offline helper picks the closest engine-tested template
+  and loads it as an undoable script. No network or API key is used.
 - **Run options:** change canvas size and time limit from the options button or
   the overflow menu. Options belong to the working draft, not to a saved
   library entry.
@@ -176,9 +198,14 @@ for `arm64-v8a` and `x86_64`.
   confirmation.
 - **Graph:** open **Graph** to interact with the rendered graph. Pinch, drag
   and the +/− buttons change real gnuplot ranges or 3D view angles; the range
-  label under the graph shows the current window, and the fit/reset icon
-  restores the original view. Press **PNG** to save the graph at 1600 px through
+  label and zoom-factor badge under the graph show the current window. Use
+  **Grid On/Off** to toggle theme-styled grid lines, **Inspect** to tap for a
+  crosshair with x/y readout, and **Reset** (or double-tap) to restore the
+  original view. Press **Save PNG** to save the graph at 1600 px wide through
   the system file picker. No storage permission is requested.
+- **Theme:** tap the sun/moon icon in any top bar to switch dark/light. The
+  choice persists across restarts, and the Graph tab reruns gnuplot in matching
+  colours.
 
 Draft autosave is local to the app's private storage. The saved-script library
 is local-only; there is no account, sync or network code in Phase 2.
@@ -203,14 +230,15 @@ when (val result = engine.run(request)) {
 ```
 
 The engine prepends a fixed managed preamble (UTF-8, `set terminal svg ...`,
-`set output 'out.svg'`), appends a managed metadata epilogue and `set output`
-so every run writes exactly `out.svg`. Graph metadata (plot box, axis ranges,
-log/time state, 3D view angles and terminal geometry) is captured through
-sentinel lines and stripped from warnings and error output. A navigation run
-rewrites the script by inserting range/view overrides on the plot command line
-and removing conflicting inline ranges; the rewritten script is re-validated
-against the 256 KiB limit. Script error line numbers are mapped back to the
-caller's original script.
+`set output 'out.svg'`, plus a theme-aware background, palette and text/border
+colours when `darkTheme = true`) and appends a managed metadata epilogue and
+`set output` so every run writes exactly `out.svg`. Graph metadata (plot box,
+axis ranges, log/time state, 3D view angles and terminal geometry) is captured
+through sentinel lines and stripped from warnings and error output. A
+navigation run rewrites the script by inserting range/view/grid overrides on
+the plot command line and removing conflicting inline ranges; the rewritten
+script is re-validated against the 256 KiB limit. Script error line numbers are
+mapped back to the caller's original script.
 
 Default limits (`EngineLimits`): 5 s wall time, 256 MiB heap budget, 8 MiB
 stack, 4 MiB SVG output, 32 KiB console log, 256 KiB script, 2 MiB total data
@@ -233,18 +261,19 @@ least-squares example uses `set fit nologfile` so `fit` runs without writing
 SVG preview and PNG export both use AndroidSVG 1.4. The Graph tab performs live
 navigation by rerunning gnuplot with new ranges/view angles and fitting the new
 SVG (AndroidSVG) to the viewport; drag/pinch transforms are only transient
-feedback while the new render computes. **PNG** rasterises the displayed SVG at
-1600 px wide (aspect ratio preserved, white background) and writes it through
+feedback while the new render computes. **Save PNG** rasterises the displayed
+SVG at 1600 px wide (aspect ratio preserved) and writes it through
 `ActivityResultContracts.CreateDocument("image/png")`; the app writes only the
-bytes it generated. The default 800 x 600 graph exports at 1600 x 1200.
+bytes it generated. The default 720 x 960 canvas exports at 1600 x 2133 (the
+Standard 800 x 600 canvas exports at 1600 x 1200).
 
 ## Running the tests
 
 ```powershell
-# JVM unit tests: 55 tests
+# JVM unit tests: 65 tests
 .\gradlew.bat --no-daemon testDebugUnitTest
 
-# Instrumented tests on a connected device/emulator: 43 tests
+# Instrumented tests on a connected device/emulator: 49 tests
 .\gradlew.bat --no-daemon connectedDebugAndroidTest
 
 # Run one class only, for example the real-engine suite
@@ -252,36 +281,42 @@ bytes it generated. The default 800 x 600 graph exports at 1600 x 1200.
   "-Pandroid.testInstrumentationRunnerArguments.class=com.gnuplatz.engine.EngineInstrumentedTest"
 ```
 
-JVM tests (55):
+JVM tests (65):
 
 - `EngineErrorMapperTest` (13): typed engine errors, line-number mapping,
   warnings and sandbox notices.
 - `EngineMetadataTest` (5): sentinel metadata parsing for 2D/3D/map views,
   log-axis detection, invalid input rejection and managed block stripping.
-- `PlotScriptRewriterTest` (8): navigation analysis for all built-in examples,
+- `PlotScriptRewriterTest` (10): navigation analysis for all built-in examples,
   multiplot/multiple-plot rejection, same-line range/view override insertion,
-  inline range stripping, semicolons, quotes/comments/continuations and exact
-  number round-tripping.
+  inline range stripping, semicolons, quotes/comments/continuations, grid
+  state/override styling and exact number round-tripping.
 - `PlaygroundLogicTest` (13): data-file name/size rules, UTF-8 budgets, JSON
-  codec, run options to engine limits, title validation, undo/redo coalescing,
-  bounds and barriers, example/reference catalogue invariants.
+  codec, run options to engine limits (including the Tall default), title
+  validation, undo/redo coalescing, bounds and barriers,
+  example/reference catalogue invariants.
 - `GnuplotSyntaxTest` (6): comments, strings/escapes, numbers, commands,
   keywords/functions, token ordering and line spans.
-- `GraphNavigatorTest` (10): linear and log-space 2D zoom, pixel-to-range pan
+- `GraphNavigatorTest` (12): linear and log-space 2D zoom, pixel-to-range pan
   and pinch mapping, letterboxed plot boxes, 3D volume zoom and rotation
-  wrapping, map-view dispatch, invalid input guards, range labels and same-view
-  detection.
+  wrapping, map-view dispatch, invalid input guards, range labels, zoom factor
+  and plot-kind labels, tap sampling and same-view detection.
+- `PlotSeriesParserTest` (4): multiline plot continuations, quoted commas,
+  explicit colours, `notitle`, fallback expression titles and plotless scripts.
+- `OfflineAiWriterTest` (2): prompt routing to engine-tested bundled templates
+  and validation of all suggestion chips.
 
-Instrumented tests (43, on the API 37 x86_64 AVD):
+Instrumented tests (49, on the API 37 x86_64 AVD):
 
-- `EngineInstrumentedTest` (26): the 16-test Phase 1 engine and sandbox suite
+- `EngineInstrumentedTest` (27): the 16-test Phase 1 engine and sandbox suite
   unchanged, plus real-engine metadata capture/stripping, explicit and inline
   2D range overrides, log/time/polar/parametric navigation, 3D surface
-  rotation and zoom, contour-map 2D pan, multiplot/multi-command/plotless
-  rejection and rewritten-script size limits.
-- `PreviewUiTest` (4): live range labels, button callbacks, gesture capture,
+  rotation and zoom, contour-map 2D pan, dark-theme preamble output,
+  multiplot/multi-command/plotless rejection and rewritten-script size limits.
+- `PreviewUiTest` (5): live range labels, button callbacks, gesture capture,
   accepted and refused transform snap-back, reset-key re-render, disabled
-  non-navigable controls, running/updating/stale states and 3D/map hints.
+  non-navigable controls, running/updating/stale states, 3D/map hints, grid
+  toggle, inspect readout, legend chips and double-tap reset.
 - `EngineDemoFlowTest` (1): open the damped-oscillation example, apply run
   options, run with the packaged engine, export PNG through DocumentsUI, read
   it back and verify a 1600 x 1200 PNG.
@@ -294,10 +329,14 @@ Instrumented tests (43, on the API 37 x86_64 AVD):
   restore, draft persistence and restore; live navigation reruns without
   history entries, preserved baseline metadata, reset restoring the initial
   view, concurrent navigation rejection and failure keeping the old graph.
-- `PlaygroundUiFlowTest` (7): save/rename/open/delete through the Library tab,
-  add/edit/run with a data file, dirty confirmation before opening an example,
-  run history restore, syntax snippet insertion, Graph tab zoom-out/gestures/
-  reset with real re-renders, and disabled controls for a non-navigable script.
+- `PlaygroundUiFlowTest` (10): save/rename/open/delete through the Library tab,
+  add/edit/run with a data file, data-file Plot button, dirty confirmation
+  before opening an example, run history restore, syntax snippet insertion,
+  quick keys, offline AI Write, persisted theme toggle, Graph tab zoom-out/
+  gestures/reset with real re-renders, and disabled controls for a
+  non-navigable script.
+- `ThemeInstrumentedTest` (1): toggle switches mode and persists across
+  controller re-creation.
 
 Instrumented tests clean up run directories, exported files, saved test
 scripts and draft preferences. On Android 17 the suite uses AndroidX Test 1.7.0
@@ -342,16 +381,18 @@ Room and Navigation Compose are used under Apache License 2.0.
 
 The complete record is in [`docs/PHASE-2.md`](docs/PHASE-2.md). Summary:
 
-- 55/55 JVM tests and 43/43 instrumented tests pass on the API 37 x86_64
+- 65/65 JVM tests and 49/49 instrumented tests pass on the API 37 x86_64
   emulator.
 - The native engines are unchanged from Phase 1, pass the ELF verification and
-  still pass all 16 original engine/sandbox tests alongside 10 real-engine graph
-  metadata/navigation tests.
+  still pass all 16 original engine/sandbox tests alongside 11 real-engine graph
+  metadata/navigation/theme tests.
 - The debug APK contains both engine ABIs, the licence/patch assets and the
   Room/Navigation libraries, with no network or storage permissions.
 - Graph navigation reruns gnuplot in the same sandbox and does not add run
   history entries. It requires a single `plot`/`splot` command; multiplot and
   multiple-plot-command scripts remain viewable with navigation disabled.
+- **Offline AI Write:** template matching over the bundled examples only; it is
+  not a generative model and sends nothing over the network.
 - **Local only:** accounts, Firebase Auth/Firestore, backend/Cloud Run, graph
   matching + learn panel, competitions and the updater are later phases and
   are not implemented.

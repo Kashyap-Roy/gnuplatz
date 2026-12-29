@@ -35,7 +35,7 @@ class AndroidGnuplotEngine(context: Context) : GnuplotEngine {
         validateRequest(request)?.let { return@withContext PlotResult.Failure(it) }
         val navigation = request.navigation
         val sourceScript = if (navigation != null) {
-            PlotScriptRewriter.withNavigation(request.script, navigation)
+            PlotScriptRewriter.withNavigation(request.script, navigation, request.darkTheme)
                 ?: return@withContext PlotResult.Failure(
                     EngineError(
                         kind = EngineErrorKind.INVALID_INPUT,
@@ -191,7 +191,7 @@ class AndroidGnuplotEngine(context: Context) : GnuplotEngine {
         val canonicalRunsRoot = runsRoot.canonicalFile
         require(canonicalRun.parentFile == canonicalRunsRoot) { "run directory escaped its root" }
 
-        val bundle = buildScript(sourceScript, limits)
+        val bundle = buildScript(sourceScript, limits, request.darkTheme)
         File(canonicalRun, SCRIPT_NAME).writeText(bundle.source, Charsets.UTF_8)
         for ((name, bytes) in request.dataFiles) {
             File(canonicalRun, name).writeBytes(bytes)
@@ -323,13 +323,40 @@ class AndroidGnuplotEngine(context: Context) : GnuplotEngine {
         )
     }
 
-    private fun buildScript(userScript: String, limits: EngineLimits): ScriptBundle {
-        val preamble = listOf(
-            "# GNUPLATZ managed preamble",
-            "set encoding utf8",
-            "set terminal svg size ${limits.graphWidth},${limits.graphHeight} enhanced font 'sans,11' rounded",
-            "set output 'out.svg'",
-        )
+    private fun buildScript(userScript: String, limits: EngineLimits, darkTheme: Boolean): ScriptBundle {
+        val background = if (darkTheme) "#0b1220" else "#ffffff"
+        val series = if (darkTheme) {
+            listOf("#2dd4bf", "#fbbf24", "#f472b6", "#60a5fa", "#a3e635", "#c084fc", "#f87171", "#22d3ee")
+        } else {
+            listOf("#0d9488", "#d97706", "#db2777", "#2563eb", "#65a30d", "#9333ea", "#dc2626", "#0891b2")
+        }
+        val scriptUsesGrid = PlotScriptRewriter.scriptUsesGrid(userScript)
+        val preamble = buildList {
+            add("# GNUPLATZ managed preamble")
+            add("set encoding utf8")
+            add(
+                "set terminal svg size ${limits.graphWidth},${limits.graphHeight} enhanced font 'sans,11' " +
+                    "rounded background rgb '$background'",
+            )
+            add("set output 'out.svg'")
+            // Consistent teal/orange/pink series palette that reads well on both themes.
+            series.forEachIndexed { index, color ->
+                add("set linetype ${index + 1} lc rgb '$color' lw 2")
+            }
+            if (scriptUsesGrid) {
+                add(if (darkTheme) "set grid lc rgb '#334155'" else "set grid lc rgb '#cbd5e1'")
+            }
+            if (darkTheme) {
+                add("set border lc rgb '#94a3b8'")
+                add("set tics textcolor rgb '#cbd5e1'")
+                add("set key textcolor rgb '#e2e8f0'")
+                add("set title textcolor rgb '#f8fafc'")
+                add("set xlabel textcolor rgb '#e2e8f0'")
+                add("set ylabel textcolor rgb '#e2e8f0'")
+                add("set y2label textcolor rgb '#e2e8f0'")
+                add("set zlabel textcolor rgb '#e2e8f0'")
+            }
+        }
         val viewFormat = List(22) { "%.17g" }.joinToString("|")
         val viewArgs = listOf(
             "GPVAL_PLOT",

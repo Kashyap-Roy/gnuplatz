@@ -106,9 +106,9 @@ class EngineDemoFlowTest {
             timeoutMillis = 20_000L,
         )
         compose.onNodeWithContentDescription(previewDescription).assertExists()
-        compose.onNodeWithText("PNG").assertExists()
+        compose.onNodeWithText("Save PNG").assertExists()
 
-        compose.onNodeWithText("PNG").performClick()
+        compose.onNodeWithText("Save PNG").performClick()
 
         // DocumentsUI opens in Downloads with "gnuplatz-graph.png" prefilled.
         // Replace it with a unique name before pressing SAVE.

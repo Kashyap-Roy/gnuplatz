@@ -88,11 +88,11 @@ class PlaygroundLogicTest {
     @Test
     fun runOptionsMapToEngineLimitsAndRejectBadValues() {
         val defaults = RunOptions()
-        assertEquals(CanvasPreset.STANDARD, defaults.canvas)
+        assertEquals(CanvasPreset.TALL, defaults.canvas)
         assertEquals(5_000L, defaults.timeoutMs)
         val limits = defaults.toLimits()
-        assertEquals(800, limits.graphWidth)
-        assertEquals(600, limits.graphHeight)
+        assertEquals(720, limits.graphWidth)
+        assertEquals(960, limits.graphHeight)
         assertEquals(5_000L, limits.timeoutMs)
 
         val tall = RunOptions(canvas = CanvasPreset.TALL, timeoutMs = 10_000L).toLimits()
@@ -107,7 +107,7 @@ class PlaygroundLogicTest {
             RunOptions.fromStored("TALL", 10_000L),
         )
         assertEquals(RunOptions.DEFAULT_TIMEOUT_MS, RunOptions.fromStored("bogus", 99_999L).timeoutMs)
-        assertEquals(CanvasPreset.STANDARD, RunOptions.fromStored("bogus", 3_000L).canvas)
+        assertEquals(CanvasPreset.TALL, RunOptions.fromStored("bogus", 3_000L).canvas)
 
         val bad = runCatching { RunOptions(timeoutMs = 123L) }.isFailure
         assertTrue("unsupported timeout should throw", bad)

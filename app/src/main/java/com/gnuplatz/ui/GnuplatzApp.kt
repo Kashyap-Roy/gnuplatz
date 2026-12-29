@@ -19,6 +19,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,6 +47,7 @@ import com.gnuplatz.ui.playground.GraphRoute
 import com.gnuplatz.ui.playground.PlaygroundRoute
 import com.gnuplatz.ui.playground.PlaygroundViewModel
 import com.gnuplatz.ui.reference.ReferenceScreen
+import com.gnuplatz.ui.theme.LocalGnuplatzDark
 
 private object Routes {
     const val PLAYGROUND = "playground"
@@ -75,6 +77,13 @@ fun GnuplatzApp() {
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: Routes.PLAYGROUND
     val lifecycleOwner = LocalLifecycleOwner.current
+    val darkTheme = LocalGnuplatzDark.current
+
+    // Keep gnuplot's SVG background/palette in sync with the app theme even
+    // when the user runs from the Playground tab before opening Graph.
+    LaunchedEffect(darkTheme) {
+        playgroundViewModel.setGraphDark(darkTheme)
+    }
 
     DisposableEffect(lifecycleOwner, playgroundViewModel) {
         val observer = LifecycleEventObserver { _, event ->
@@ -158,6 +167,7 @@ fun GnuplatzApp() {
                     viewModel = playgroundViewModel,
                     onOpenExamples = { navigateTo(Routes.EXAMPLES) },
                     onShowGraph = { navigateTo(Routes.GRAPH) },
+                    onOpenSyntax = { navigateTo(Routes.SYNTAX) },
                 )
             }
             composable(Routes.GRAPH) {

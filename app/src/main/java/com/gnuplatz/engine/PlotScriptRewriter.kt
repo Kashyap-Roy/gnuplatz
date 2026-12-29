@@ -68,7 +68,11 @@ object PlotScriptRewriter {
      * Returns a rewritten script for navigation, or null when the script has
      * no single plot command that can be safely re-ranged.
      */
-    fun withNavigation(script: String, navigation: PlotNavigation): String? {
+    fun withNavigation(
+        script: String,
+        navigation: PlotNavigation,
+        darkTheme: Boolean = false,
+    ): String? {
         val analysis = analyze(script)
         if (!analysis.navigable) return null
         val command = scanCommands(script)
@@ -78,6 +82,7 @@ object PlotScriptRewriter {
         val viewport = navigation.viewport
         if (!validViewport(viewport, navigation.is3D, navigation.viewMap)) return null
 
+        val gridOverride = navigation.gridOverride
         val overrides = buildList {
             add("set xrange [${format(viewport.xMin)}:${format(viewport.xMax)}]")
             add("set yrange [${format(viewport.yMin)}:${format(viewport.yMax)}]")
@@ -89,6 +94,14 @@ object PlotScriptRewriter {
                     "set view ${format(viewport.rotX)}, ${format(viewport.rotZ)}, " +
                         "${format(viewport.viewScale)}, ${format(viewport.viewZScale)}",
                 )
+            }
+            when (gridOverride) {
+                false -> add("unset grid")
+                true -> if (!scriptUsesGrid(script)) {
+                    val gridColor = if (darkTheme) "#334155" else "#cbd5e1"
+                    add("set grid lc rgb '$gridColor'")
+                }
+                null -> Unit
             }
         }
         val prefix = overrides.joinToString(separator = "; ") + "; "
@@ -106,6 +119,22 @@ object PlotScriptRewriter {
         val keywordPart = script.substring(plotCommand.start, plotCommand.keywordEnd)
         val tail = script.substring(rangeEnd)
         return head + prefix + keywordPart + blanked + tail
+    }
+
+    /** Effective grid state after running the script's own `set/unset grid` commands. */
+    fun scriptUsesGrid(script: String): Boolean {
+        var grid = false
+        for (command in scanCommands(script)) {
+            val normalized = command.text.trim().lowercase(Locale.US)
+            if (normalized == "set grid" || normalized.startsWith("set grid ") || normalized.startsWith("set grid\t")) {
+                grid = true
+            } else if (normalized == "unset grid" || normalized.startsWith("unset grid ") ||
+                normalized.startsWith("unset grid\t")
+            ) {
+                grid = false
+            }
+        }
+        return grid
     }
 
     private fun stripRangeSpan(script: String, command: PlotCommand): Pair<Int, Int> {

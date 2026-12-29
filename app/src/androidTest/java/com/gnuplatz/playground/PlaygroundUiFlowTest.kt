@@ -60,6 +60,7 @@ class PlaygroundUiFlowTest {
                 .filter { it.title.startsWith(prefix) }
                 .forEach { repo.deleteScript(it.id) }
             app.getSharedPreferences("gnuplatz_playground_draft", Context.MODE_PRIVATE).edit().clear().commit()
+            app.getSharedPreferences("gnuplatz_theme", Context.MODE_PRIVATE).edit().clear().commit()
         }
     }
 
@@ -206,14 +207,14 @@ class PlaygroundUiFlowTest {
         compose.onNodeWithTag("script-editor").performTextReplacement("plot cos(x)\n")
         compose.waitForIdle()
         compose.onNodeWithTag("nav-graph").performClick()
-        compose.waitUntilAtLeastOneExists(hasText("Earlier run"), timeoutMillis = 5_000L)
+        compose.waitUntilAtLeastOneExists(hasText("Earlier run", substring = true), timeoutMillis = 5_000L)
 
         compose.onNodeWithTag("nav-playground").performClick()
         compose.waitUntilAtLeastOneExists(hasTestTag("run-button"), timeoutMillis = 5_000L)
         compose.onNodeWithTag("run-button").performClick()
         compose.waitUntilAtLeastOneExists(hasContentDescription(previewDescription), timeoutMillis = 20_000L)
         compose.waitUntil(timeoutMillis = 20_000L) {
-            compose.onAllNodesWithText("Earlier run").fetchSemanticsNodes().isEmpty()
+            compose.onAllNodesWithText("Earlier run", substring = true).fetchSemanticsNodes().isEmpty()
         }
 
         compose.onNodeWithTag("nav-playground").performClick()
@@ -338,6 +339,67 @@ class PlaygroundUiFlowTest {
         compose.onNodeWithContentDescription("Reset view").performClick()
         waitForExactRange(initialLabel)
         compose.onNodeWithContentDescription("Reset view").assertIsNotEnabled()
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun themeToggleSwitchesAndPersistsChoice() {
+        compose.waitUntilAtLeastOneExists(hasTestTag("theme-toggle"), timeoutMillis = 10_000L)
+        val prefs = ApplicationProvider.getApplicationContext<Application>()
+            .getSharedPreferences("gnuplatz_theme", Context.MODE_PRIVATE)
+        val startedDark = compose.onAllNodes(
+            androidx.compose.ui.test.hasContentDescription("Switch to light theme"),
+        ).fetchSemanticsNodes().isNotEmpty()
+
+        compose.onNodeWithTag("theme-toggle").performClick()
+        compose.waitForIdle()
+        val expected = if (startedDark) "LIGHT" else "DARK"
+        assertTrue(
+            "theme choice should be persisted, got ${prefs.getString("mode", null)}",
+            prefs.getString("mode", null) == expected,
+        )
+        val newDescription = if (startedDark) "Switch to dark theme" else "Switch to light theme"
+        compose.onNodeWithContentDescription(newDescription).assertExists()
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun quickKeysAndOfflineAiWriteUpdateTheScript() {
+        startNewScript()
+        compose.onNodeWithTag("quick-key-0").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("script-editor")
+            .assertTextContains("plot sin(x)", substring = true)
+
+        compose.onNodeWithTag("ai-write-button").performClick()
+        compose.waitUntilAtLeastOneExists(hasTestTag("ai-write-prompt"), timeoutMillis = 5_000L)
+        compose.onNodeWithTag("ai-write-prompt").performTextReplacement("contour map")
+        compose.waitUntilAtLeastOneExists(hasText("3D contour map", substring = true), timeoutMillis = 5_000L)
+        compose.onNodeWithTag("ai-write-apply").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("script-editor")
+            .assertTextContains("splot", substring = true)
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun dataFilePlotButtonLoadsRunsAndOpensGraph() {
+        startNewScript()
+        compose.onNodeWithTag("data-files-button").performClick()
+        compose.waitUntilAtLeastOneExists(hasTestTag("add-data-file"), timeoutMillis = 5_000L)
+        compose.onNodeWithTag("add-data-file").performClick()
+        compose.waitUntilAtLeastOneExists(hasTestTag("datafile-name"), timeoutMillis = 5_000L)
+        compose.onNodeWithTag("datafile-name").performTextReplacement("points.dat")
+        compose.onNodeWithTag("datafile-content").performTextReplacement("0 0\n1 1\n2 4\n3 9\n")
+        compose.onNodeWithTag("datafile-save").performClick()
+        compose.waitUntilAtLeastOneExists(hasTestTag("plot-data-file-points.dat"), timeoutMillis = 5_000L)
+        compose.onNodeWithTag("plot-data-file-points.dat").performClick()
+        compose.waitUntilAtLeastOneExists(
+            hasContentDescription(previewDescription),
+            timeoutMillis = 20_000L,
+        )
+        compose.onNodeWithTag("script-editor").assertDoesNotExist()
+        compose.onNodeWithTag("graph-range").assertExists()
     }
 
     @OptIn(ExperimentalTestApi::class)

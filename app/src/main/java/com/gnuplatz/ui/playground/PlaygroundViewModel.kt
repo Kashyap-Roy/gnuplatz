@@ -77,6 +77,8 @@ data class PlaygroundUiState(
     val canRedo: Boolean = false,
     val initialized: Boolean = false,
     val graphRevision: Int = 0,
+    val graphDark: Boolean = false,
+    val graphGridOverride: Boolean? = null,
 ) {
     val graphSuccess: PlotResult.Success?
         get() = lastRun?.result as? PlotResult.Success
@@ -93,6 +95,17 @@ data class PlaygroundUiState(
             val current = graphMetadata?.viewport ?: return true
             return GraphNavigator.sameView(current, initial)
         }
+
+    /** Whether the grid is currently on for the graph tab (script default or manual override). */
+    val graphGridOn: Boolean
+        get() {
+            val run = lastRun ?: return false
+            return graphGridOverride ?: PlotScriptRewriter.scriptUsesGrid(run.script)
+        }
+
+    /** Current zoom relative to the initial run (1.0 on first render or rotation-only 3D). */
+    val graphZoomFactor: Double
+        get() = GraphNavigator.zoomFactor(lastRun?.initialMetadata, graphMetadata)
 
     /** True when the editor differs from the last loaded or saved library state. */
     val isDirty: Boolean
@@ -256,6 +269,99 @@ class PlaygroundViewModel(application: Application) : AndroidViewModel(applicati
         emit("Inserted$label into the script.")
     }
 
+    /** Inserts literal text at the cursor (used by editor quick keys). */
+    fun insertTextAtCursor(text: String) {
+        val current = _state.value
+        if (current.running) return
+        val body = current.script
+        val start = minOf(current.selectionStart, current.selectionEnd).coerceIn(0, body.length)
+        val end = maxOf(current.selectionStart, current.selectionEnd).coerceIn(0, body.length)
+        val newScript = body.substring(0, start) + text + body.substring(end)
+        val cursor = start + text.length
+        editHistory.record(
+            before = EditHistory.Snapshot(body, current.selectionStart, current.selectionEnd),
+            now = System.currentTimeMillis(),
+            mergeWithPrevious = false,
+        )
+        _state.update {
+            it.copy(
+                script = newScript,
+                selectionStart = cursor,
+                selectionEnd = cursor,
+                canUndo = editHistory.canUndo,
+                canRedo = editHistory.canRedo,
+            )
+        }
+        scheduleDraftSave()
+    }
+
+    /** Applies an offline AI Write template or guided lesson script as an undoable edit. */
+    fun applyGeneratedScript(
+        title: String,
+        script: String,
+        dataFiles: List<DataFile> = emptyList(),
+        sourceLabel: String = "template",
+    ) {
+        val current = _state.value
+        if (current.running) return
+        editHistory.record(
+            before = EditHistory.Snapshot(current.script, current.selectionStart, current.selectionEnd),
+            now = System.currentTimeMillis(),
+            mergeWithPrevious = false,
+        )
+        _state.update {
+            it.copy(
+                title = title,
+                script = script,
+                dataFiles = dataFiles,
+                openScriptId = null,
+                selectionStart = 0,
+                selectionEnd = 0,
+                baselineTitle = title,
+                baselineScript = script,
+                baselineDataFiles = dataFiles,
+                lastRun = null,
+                graphGridOverride = null,
+                canUndo = editHistory.canUndo,
+                canRedo = editHistory.canRedo,
+            )
+        }
+        persistDraftNow()
+        emit("Loaded $sourceLabel \"$title\".")
+    }
+
+    /** Builds a ready-to-run plot command for one of the script's attached data files. */
+    fun plotDataFile(name: String) {
+        val current = _state.value
+        if (current.running) return
+        val safeTitle = name.replace('"', '\'')
+        val script = buildString {
+            append("set title \"$safeTitle\"\n")
+            append("set xlabel \"x\"\n")
+            append("set ylabel \"y\"\n")
+            append("set grid\n")
+            append("plot '$name' using 1:2 with linespoints lw 2 title '$safeTitle'\n")
+        }
+        editHistory.record(
+            before = EditHistory.Snapshot(current.script, current.selectionStart, current.selectionEnd),
+            now = System.currentTimeMillis(),
+            mergeWithPrevious = false,
+        )
+        _state.update {
+            it.copy(
+                script = script,
+                selectionStart = script.length,
+                selectionEnd = script.length,
+                lastRun = null,
+                graphGridOverride = null,
+                canUndo = editHistory.canUndo,
+                canRedo = editHistory.canRedo,
+            )
+        }
+        scheduleDraftSave()
+        emit("Loaded a plot command for \"$name\".")
+    }
+
     // ---- Script lifecycle ------------------------------------------------
 
     fun loadExample(exampleId: String) {
@@ -278,6 +384,7 @@ class PlaygroundViewModel(application: Application) : AndroidViewModel(applicati
                 baselineScript = example.script,
                 baselineDataFiles = example.dataFiles,
                 lastRun = null,
+                graphGridOverride = null,
                 canUndo = false,
                 canRedo = false,
             )
@@ -301,6 +408,7 @@ class PlaygroundViewModel(application: Application) : AndroidViewModel(applicati
                 baselineScript = STARTER_SCRIPT,
                 baselineDataFiles = emptyList(),
                 lastRun = null,
+                graphGridOverride = null,
                 canUndo = false,
                 canRedo = false,
             )
@@ -325,6 +433,7 @@ class PlaygroundViewModel(application: Application) : AndroidViewModel(applicati
                 baselineScript = entity.script,
                 baselineDataFiles = files,
                 lastRun = null,
+                graphGridOverride = null,
                 canUndo = false,
                 canRedo = false,
             )
@@ -449,6 +558,7 @@ class PlaygroundViewModel(application: Application) : AndroidViewModel(applicati
             script = current.script,
             dataFiles = current.dataFiles.associate { it.name to it.content.toByteArray(Charsets.UTF_8) },
             limits = current.options.toLimits(),
+            darkTheme = current.graphDark,
         )
         _state.update { it.copy(running = true) }
         viewModelScope.launch {
@@ -499,6 +609,7 @@ class PlaygroundViewModel(application: Application) : AndroidViewModel(applicati
                     lastRun = snapshot,
                     history = (listOf(entry) + state.history).take(MAX_HISTORY),
                     graphRevision = state.graphRevision + 1,
+                    graphGridOverride = null,
                 )
             }
         }
@@ -525,27 +636,86 @@ class PlaygroundViewModel(application: Application) : AndroidViewModel(applicati
         snapshot.initialMetadata?.viewport
     }
 
+    /** Toggles the grid for the current graph by re-rendering with an injected set/unset grid. */
+    fun toggleGraphGrid(): Boolean {
+        val current = _state.value
+        val snapshot = current.lastRun ?: return false
+        if (!snapshot.navigable || current.running) return false
+        return rerenderGraph(
+            compute = { _, metadata -> metadata.viewport },
+            allowSameView = true,
+            gridOverride = !current.graphGridOn,
+            navigationRequired = true,
+            updateGridOverride = true,
+        )
+    }
+
+    /** Re-renders the current graph when the app switches between light and dark mode. */
+    fun setGraphDark(dark: Boolean) {
+        val current = _state.value
+        if (current.graphDark == dark) return
+        _state.update { it.copy(graphDark = dark) }
+        if (current.running) return
+        val snapshot = current.lastRun ?: return
+        if (snapshot.result !is PlotResult.Success) return
+        rerenderGraph(
+            compute = { _, metadata -> metadata.viewport },
+            allowSameView = true,
+            gridOverride = current.graphGridOverride,
+            navigationRequired = snapshot.navigable,
+            updateGridOverride = false,
+        )
+    }
+
     private fun navigateGraph(compute: (PlotMetadata) -> PlotViewport?): Boolean =
         navigateGraph { _, metadata -> compute(metadata) }
 
-    private fun navigateGraph(compute: (RunSnapshot, PlotMetadata) -> PlotViewport?): Boolean {
+    private fun navigateGraph(compute: (RunSnapshot, PlotMetadata) -> PlotViewport?): Boolean =
+        rerenderGraph(
+            compute = compute,
+            allowSameView = false,
+            gridOverride = _state.value.graphGridOverride,
+            navigationRequired = true,
+            updateGridOverride = false,
+        )
+
+    private fun rerenderGraph(
+        compute: (RunSnapshot, PlotMetadata) -> PlotViewport?,
+        allowSameView: Boolean,
+        gridOverride: Boolean?,
+        navigationRequired: Boolean,
+        updateGridOverride: Boolean,
+    ): Boolean {
         val current = _state.value
         if (current.running) return false
         val snapshot = current.lastRun ?: return false
-        if (!snapshot.navigable) return false
+        if (navigationRequired && !snapshot.navigable) return false
         val success = snapshot.result as? PlotResult.Success ?: return false
-        val metadata = success.metadata ?: return false
-        val target = compute(snapshot, metadata) ?: return false
-        if (GraphNavigator.sameView(metadata.viewport, target)) return false
+        val metadata = success.metadata
+        val target = if (navigationRequired) {
+            val currentMetadata = metadata ?: return false
+            val computed = compute(snapshot, currentMetadata) ?: return false
+            if (!allowSameView && GraphNavigator.sameView(currentMetadata.viewport, computed)) return false
+            computed
+        } else {
+            null
+        }
+        val navigation = if (navigationRequired && target != null && metadata != null) {
+            PlotNavigation(
+                viewport = target,
+                is3D = metadata.is3D,
+                viewMap = metadata.viewMap,
+                gridOverride = gridOverride,
+            )
+        } else {
+            null
+        }
         val request = GnuplotRequest(
             script = snapshot.script,
             dataFiles = snapshot.dataFiles.associate { it.name to it.content.toByteArray(Charsets.UTF_8) },
             limits = snapshot.options.toLimits(),
-            navigation = PlotNavigation(
-                viewport = target,
-                is3D = metadata.is3D,
-                viewMap = metadata.viewMap,
-            ),
+            navigation = navigation,
+            darkTheme = current.graphDark,
         )
         _state.update { it.copy(running = true) }
         viewModelScope.launch {
@@ -564,8 +734,9 @@ class PlaygroundViewModel(application: Application) : AndroidViewModel(applicati
             }
             val updatedSuccess = result as? PlotResult.Success
             val newMetadata = updatedSuccess?.metadata
+            val accepted = updatedSuccess != null && (navigation == null || newMetadata != null)
             val failureMessage = when {
-                updatedSuccess != null && newMetadata != null -> null
+                accepted -> null
                 result is PlotResult.Failure -> result.error.summary
                 else -> "The updated graph did not include axis metadata."
             }
@@ -573,12 +744,13 @@ class PlaygroundViewModel(application: Application) : AndroidViewModel(applicati
                 val latest = state.lastRun
                 state.copy(
                     running = false,
-                    lastRun = if (newMetadata != null && latest != null) {
+                    lastRun = if (accepted && latest != null) {
                         latest.copy(result = result)
                     } else {
                         latest
                     },
                     graphRevision = state.graphRevision + 1,
+                    graphGridOverride = if (accepted && updateGridOverride) gridOverride else state.graphGridOverride,
                 )
             }
             if (failureMessage != null) {
@@ -606,6 +778,7 @@ class PlaygroundViewModel(application: Application) : AndroidViewModel(applicati
                 canUndo = editHistory.canUndo,
                 canRedo = editHistory.canRedo,
                 lastRun = null,
+                graphGridOverride = null,
             )
         }
         scheduleDraftSave()

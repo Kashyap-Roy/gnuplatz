@@ -11,6 +11,46 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class GraphNavigatorTest {
+    @Test
+    fun zoomFactorAndPlotKindDescribeNavigationState() {
+        val initial = metadata(PlotViewport(-10.0, 10.0, -5.0, 5.0))
+        val zoomed = metadata(PlotViewport(-5.0, 5.0, -2.5, 2.5))
+        assertEquals(2.0, GraphNavigator.zoomFactor(initial, zoomed), 1e-9)
+        assertEquals(1.0, GraphNavigator.zoomFactor(initial, initial), 1e-9)
+        assertEquals(1.0, GraphNavigator.zoomFactor(null, zoomed), 1e-9)
+        assertEquals("2D CARTESIAN", GraphNavigator.plotKindLabel(initial))
+        assertEquals(
+            "3D SURFACE",
+            GraphNavigator.plotKindLabel(metadata(is3D = true, viewMap = false)),
+        )
+        assertEquals(
+            "3D CONTOUR MAP",
+            GraphNavigator.plotKindLabel(metadata(is3D = true, viewMap = true)),
+        )
+    }
+
+    @Test
+    fun sampleMapsFittedTapBackToDataCoordinatesIncludingLogAxis() {
+        val meta = metadata(
+            PlotViewport(0.0, 100.0, 1.0, 1000.0, xLogBase = null, yLogBase = 10.0),
+            plotLeft = 100f,
+            plotRight = 700f,
+            plotTop = 100f,
+            plotBottom = 500f,
+            docWidth = 800f,
+            docHeight = 600f,
+        )
+        // Viewport 800x600 fits the 800x600 document at 1:1 with plot box center
+        // at document (400, 300) -> screen (400, 300).
+        val center = GraphNavigator.sample(meta, 400.0, 300.0, 800, 600)
+        assertNotNull(center)
+        assertEquals(50.0, center!!.x, 1e-6)
+        // y=300 is halfway vertically in log space between 1 and 1000.
+        assertEquals(Math.sqrt(1000.0), center.y, 1e-6)
+        assertNull(GraphNavigator.sample(meta, 10.0, 10.0, 800, 600))
+        assertNull(GraphNavigator.sample(meta, 400.0, 300.0, 0, 600))
+    }
+
     private fun metadata(
         viewport: PlotViewport = PlotViewport(-10.0, 10.0, -10.0, 10.0),
         is3D: Boolean = false,

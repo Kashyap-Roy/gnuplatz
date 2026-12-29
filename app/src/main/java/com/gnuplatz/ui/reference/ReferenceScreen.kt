@@ -73,6 +73,7 @@ fun ReferenceScreen(onInsertSnippet: (ReferenceSnippet) -> Unit) {
                         )
                     }
                 },
+                actions = { com.gnuplatz.ui.theme.ThemeToggleButton() },
             )
         },
     ) { innerPadding ->

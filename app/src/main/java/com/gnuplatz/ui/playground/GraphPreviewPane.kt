@@ -2,9 +2,11 @@ package com.gnuplatz.ui.playground
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -15,6 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -25,9 +28,14 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.GridOff
+import androidx.compose.material.icons.rounded.GridOn
+import androidx.compose.material.icons.rounded.MyLocation
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.ZoomIn
 import androidx.compose.material.icons.rounded.ZoomOut
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -36,6 +44,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -43,24 +52,31 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.gnuplatz.engine.EngineError
+import com.gnuplatz.engine.PlotMetadata
 import com.gnuplatz.engine.PlotResult
 import com.gnuplatz.ui.components.ZoomableSvg
+import com.gnuplatz.ui.theme.GraphPalette
+import com.gnuplatz.ui.theme.LocalGnuplatzDark
 import java.util.Locale
 
 /**
- * Live graph card: gestures/buttons request a re-rendered gnuplot window so
- * zooming out reveals more of the graph instead of shrinking a static image.
- * PNG export, warning details and typed engine errors live here too.
+ * Live graph card: toolbar (grid, inspect, reset, PNG), real gnuplot SVG with
+ * pan/pinch/double-tap gestures, axis range + zoom factor readouts, series
+ * chips and inspect crosshair. Every navigation gesture re-renders gnuplot
+ * with a new data window rather than pretending a static picture is a graph.
  */
 @Composable
 fun GraphPreviewPane(
@@ -72,6 +88,11 @@ fun GraphPreviewPane(
     navigable: Boolean = false,
     atInitialView: Boolean = true,
     resetKey: Any? = result,
+    gridOn: Boolean = false,
+    gridCanToggle: Boolean = false,
+    onToggleGrid: () -> Unit = {},
+    series: List<PlotSeries> = emptyList(),
+    initialMetadata: PlotMetadata? = null,
     onZoomIn: () -> Unit = {},
     onZoomOut: () -> Unit = {},
     onResetView: () -> Unit = {},
@@ -82,7 +103,32 @@ fun GraphPreviewPane(
     val metadata = success?.metadata
     val isRotating3D = metadata != null && metadata.is3D && !metadata.viewMap
     val canInteract = success != null && navigable && !running
+    val dark = LocalGnuplatzDark.current
+    val graphBackground = if (dark) GraphPalette.DarkBackground else GraphPalette.LightBackground
     var showWarnings by remember(result) { mutableStateOf(false) }
+    var inspectMode by remember { mutableStateOf(false) }
+    var inspectAt by remember { mutableStateOf<Offset?>(null) }
+    var inspectSample by remember { mutableStateOf<GraphNavigator.Sample?>(null) }
+    var canvasSize by remember { mutableStateOf(IntSize.Zero) }
+    val inspectSupported = success != null && metadata != null && !isRotating3D
+
+    LaunchedEffect(resetKey, success?.svg) {
+        inspectAt = null
+        inspectSample = null
+    }
+    LaunchedEffect(running) {
+        if (running) {
+            inspectAt = null
+            inspectSample = null
+        }
+    }
+    LaunchedEffect(metadata) {
+        if (metadata == null || (metadata.is3D && !metadata.viewMap)) {
+            inspectMode = false
+            inspectAt = null
+            inspectSample = null
+        }
+    }
 
     Surface(
         modifier = modifier,
@@ -90,41 +136,67 @@ fun GraphPreviewPane(
         color = MaterialTheme.colorScheme.surfaceContainer,
         tonalElevation = 2.dp,
     ) {
-        Column(modifier = Modifier.fillMaxSize().padding(14.dp)) {
+        Column(modifier = Modifier.fillMaxSize().padding(12.dp)) {
+            // Reference-style plot toolbar sits directly above the graph.
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                Text(
-                    text = "Preview",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                if (stale && success != null) {
-                    Spacer(Modifier.width(8.dp))
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = MaterialTheme.colorScheme.tertiaryContainer,
-                    ) {
-                        Text(
-                            text = "Earlier run",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onTertiaryContainer,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                FilterChip(
+                    selected = gridOn,
+                    onClick = onToggleGrid,
+                    enabled = gridCanToggle && !running,
+                    label = { Text(if (gridOn) "Grid On" else "Grid Off", style = MaterialTheme.typography.labelSmall) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = if (gridOn) Icons.Rounded.GridOn else Icons.Rounded.GridOff,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
                         )
-                    }
-                }
+                    },
+                    modifier = Modifier.height(36.dp).testTag("grid-toggle-button"),
+                )
+                FilterChip(
+                    selected = inspectMode,
+                    onClick = {
+                        inspectMode = !inspectMode
+                        if (!inspectMode) {
+                            inspectAt = null
+                            inspectSample = null
+                        }
+                    },
+                    enabled = inspectSupported && !running,
+                    label = { Text("Inspect", style = MaterialTheme.typography.labelSmall) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.MyLocation,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                    modifier = Modifier.height(36.dp).testTag("inspect-toggle-button"),
+                )
                 Spacer(Modifier.weight(1f))
-                if (success != null) {
-                    TextButton(
-                        onClick = onExportPng,
-                        enabled = !running,
-                        modifier = Modifier.testTag("export-png-button"),
-                    ) {
-                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("PNG")
-                    }
+                TextButton(
+                    onClick = onResetView,
+                    enabled = canInteract && !atInitialView,
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                    modifier = Modifier.testTag("zoom-reset-button"),
+                ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = "Reset view", modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(3.dp))
+                    Text("Reset", style = MaterialTheme.typography.labelSmall)
+                }
+                TextButton(
+                    onClick = onExportPng,
+                    enabled = success != null && !running,
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                    modifier = Modifier.testTag("export-png-button"),
+                ) {
+                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(3.dp))
+                    Text("Save PNG", style = MaterialTheme.typography.labelSmall)
                 }
             }
 
@@ -133,18 +205,44 @@ fun GraphPreviewPane(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
-                    .padding(top = 8.dp)
+                    .padding(top = 6.dp)
                     .clip(shape)
-                    .background(Color.White)
+                    .background(graphBackground)
                     .border(1.dp, MaterialTheme.colorScheme.outlineVariant, shape)
                     .testTag("preview-surface"),
             ) {
                 when {
                     success != null -> ZoomableSvg(
                         svg = success.svg,
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .onSizeChanged { canvasSize = it },
                         interactive = canInteract,
                         resetKey = resetKey,
+                        background = graphBackground,
+                        crosshair = if (inspectMode && inspectSupported) inspectAt else null,
+                        onTap = { position ->
+                            if (inspectMode && inspectSupported && metadata != null && !running) {
+                                val sample = GraphNavigator.sample(
+                                    metadata = metadata,
+                                    screenX = position.x.toDouble(),
+                                    screenY = position.y.toDouble(),
+                                    viewportWidth = canvasSize.width,
+                                    viewportHeight = canvasSize.height,
+                                )
+                                inspectAt = if (sample != null) position else null
+                                inspectSample = sample
+                            }
+                        },
+                        onDoubleTap = if (canInteract) {
+                            {
+                                inspectAt = null
+                                inspectSample = null
+                                onResetView()
+                            }
+                        } else {
+                            null
+                        },
                         onGestureEnd = { scale, offsetX, offsetY, width, height ->
                             canInteract && onTransform(
                                 scale.toDouble(),
@@ -161,10 +259,16 @@ fun GraphPreviewPane(
                 }
             }
 
+            if (success != null && running) {
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp).height(2.dp).testTag("graph-updating"),
+                )
+            }
+
             when {
                 success != null -> {
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                        modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         IconButton(
@@ -189,17 +293,6 @@ fun GraphPreviewPane(
                                 modifier = Modifier.size(20.dp),
                             )
                         }
-                        IconButton(
-                            onClick = onResetView,
-                            enabled = canInteract && !atInitialView,
-                            modifier = Modifier.size(36.dp).testTag("zoom-reset-button"),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.CenterFocusStrong,
-                                contentDescription = "Reset view",
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
                         val rangeLabel = metadata?.let { GraphNavigator.rangeLabel(it) } ?: "Graph ready"
                         Text(
                             text = rangeLabel,
@@ -207,29 +300,73 @@ fun GraphPreviewPane(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.widthIn(min = 48.dp).weight(1f).testTag("graph-range"),
+                            modifier = Modifier
+                                .widthIn(min = 48.dp)
+                                .weight(1f)
+                                .padding(horizontal = 4.dp)
+                                .testTag("graph-range"),
+                        )
+                        val zoomFactor = GraphNavigator.zoomFactor(initialMetadata, metadata)
+                        val zoomLabel = if (zoomFactor >= 100.0) {
+                            String.format(Locale.US, "%.0fx", zoomFactor)
+                        } else {
+                            String.format(Locale.US, "%.1fx", zoomFactor)
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                        ) {
+                            Text(
+                                text = zoomLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    .testTag("graph-zoom-factor"),
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val kind = metadata?.let { GraphNavigator.plotKindLabel(it) } ?: "GRAPH"
+                        val metaText = buildString {
+                            append(kind)
+                            if (series.isNotEmpty()) append(" · ${series.size} series")
+                            append(" · ${success.elapsedMs} ms")
+                        }
+                        Text(
+                            text = metaText,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f).testTag("graph-meta"),
                         )
                         if (success.warnings.isNotEmpty()) {
-                            TextButton(onClick = { showWarnings = true }) {
+                            TextButton(
+                                onClick = { showWarnings = true },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                            ) {
                                 Text("Warnings (${success.warnings.size})", style = MaterialTheme.typography.labelSmall)
                             }
                         }
                     }
-                    if (running) {
-                        LinearProgressIndicator(
-                            modifier = Modifier.fillMaxWidth().height(2.dp).testTag("graph-updating"),
-                        )
-                    }
+
                     val hint = when {
                         !navigable -> "Zoom and pan need a single plot script."
                         isRotating3D -> "Drag to rotate, pinch or +/- to zoom"
                         else -> "Pinch or +/- to zoom, drag to pan"
                     }
                     val footer = buildString {
-                        if (stale) append("Earlier run | ")
-                        if (running) append("Updating graph\u2026 | ")
+                        if (stale) append("Earlier run · ")
+                        if (running) append("Updating graph… · ")
                         append(hint)
-                        append(" | ${success.elapsedMs} ms")
+                        if (navigable) append(" · Double-tap to reset")
                     }
                     Text(
                         text = footer,
@@ -237,7 +374,77 @@ fun GraphPreviewPane(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = 2.dp),
                     )
+
+                    if (inspectMode && inspectSupported) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 6.dp)
+                                .testTag("inspect-readout"),
+                        ) {
+                            val sample = inspectSample
+                            Text(
+                                text = if (sample != null) {
+                                    "x = ${GraphNavigator.formatValue(sample.x)} · y = ${GraphNavigator.formatValue(sample.y)}"
+                                } else {
+                                    "Tap any point on a curve to inspect (x, y)"
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+
+                    val legend = series.filter { it.inLegend }
+                    if (legend.isNotEmpty()) {
+                        val palette = GraphPalette.series(dark)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 6.dp)
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            series.forEachIndexed { index, item ->
+                                if (!item.inLegend) return@forEachIndexed
+                                val color = GraphPalette.parseHex(
+                                    item.colorHex,
+                                    palette[index % palette.size],
+                                )
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    modifier = Modifier.testTag("series-chip-$index"),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(8.dp)
+                                                .clip(CircleShape)
+                                                .background(color),
+                                        )
+                                        Spacer(Modifier.width(5.dp))
+                                        Text(
+                                            text = item.title,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if (success.warnings.isNotEmpty()) {
                         Text(
                             text = success.warnings.first(),
@@ -245,6 +452,7 @@ fun GraphPreviewPane(
                             color = MaterialTheme.colorScheme.tertiary,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(top = 4.dp),
                         )
                     }
                 }
@@ -295,15 +503,15 @@ private fun EmptyPreview(modifier: Modifier = Modifier, running: Boolean) {
         Icon(
             imageVector = Icons.AutoMirrored.Rounded.ShowChart,
             contentDescription = null,
-            tint = Color(0xFF0B6E4F),
+            tint = MaterialTheme.colorScheme.primary,
             modifier = Modifier.size(54.dp),
         )
         Spacer(Modifier.height(10.dp))
         Text(
-            text = if (running) "Running gnuplot\u2026" else "No graph yet",
+            text = if (running) "Running gnuplot…" else "No graph yet",
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.SemiBold,
-            color = Color(0xFF181D1A),
+            color = MaterialTheme.colorScheme.onSurface,
         )
         Spacer(Modifier.height(4.dp))
         Text(
@@ -313,7 +521,7 @@ private fun EmptyPreview(modifier: Modifier = Modifier, running: Boolean) {
                 "Edit the script in the Playground tab, tap Run, and the live graph opens here."
             },
             style = MaterialTheme.typography.bodySmall,
-            color = Color(0xFF404942),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
         )
     }

@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.gnuplatz.engine.PlotResult
 import com.gnuplatz.svg.SvgRasterizer
+import com.gnuplatz.ui.theme.ThemeToggleButton
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -86,6 +87,7 @@ fun GraphRoute(
         onZoomIn = { viewModel.zoomGraphIn() },
         onZoomOut = { viewModel.zoomGraphOut() },
         onResetView = { viewModel.resetGraphView() },
+        onToggleGrid = { viewModel.toggleGraphGrid() },
         onTransform = { scale, offsetX, offsetY, width, height ->
             viewModel.panZoomGraph(scale, offsetX, offsetY, width, height)
         },
@@ -119,6 +121,7 @@ fun GraphScreen(
     onZoomIn: () -> Unit = {},
     onZoomOut: () -> Unit = {},
     onResetView: () -> Unit = {},
+    onToggleGrid: () -> Unit = {},
     onTransform: (scale: Double, offsetX: Double, offsetY: Double, viewportWidth: Int, viewportHeight: Int) -> Boolean =
         { _, _, _, _, _ -> false },
 ) {
@@ -148,6 +151,7 @@ fun GraphScreen(
                     }
                 },
                 actions = {
+                    ThemeToggleButton()
                     IconButton(onClick = onOpenPlayground) {
                         Icon(Icons.Rounded.Edit, contentDescription = "Edit script")
                     }
@@ -166,6 +170,11 @@ fun GraphScreen(
             navigable = state.graphNavigable,
             atInitialView = state.graphAtInitialView,
             resetKey = state.graphRevision,
+            gridOn = state.graphGridOn,
+            gridCanToggle = state.graphNavigable,
+            onToggleGrid = onToggleGrid,
+            series = state.lastRun?.let { PlotSeriesParser.parse(it.script) } ?: emptyList(),
+            initialMetadata = state.lastRun?.initialMetadata,
             onZoomIn = onZoomIn,
             onZoomOut = onZoomOut,
             onResetView = onResetView,

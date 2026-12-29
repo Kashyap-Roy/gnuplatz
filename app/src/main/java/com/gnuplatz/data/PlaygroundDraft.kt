@@ -13,13 +13,15 @@ enum class CanvasPreset(val label: String, val width: Int, val height: Int) {
 
     companion object {
         fun fromName(name: String?): CanvasPreset =
-            entries.firstOrNull { it.name == name } ?: STANDARD
+            entries.firstOrNull { it.name == name } ?: TALL
     }
 }
 
 /** Per-script run settings chosen in the playground. */
 data class RunOptions(
-    val canvas: CanvasPreset = CanvasPreset.STANDARD,
+    // Portrait-friendly default: the Graph tab is a tall phone canvas, so a
+    // 3:4 graph fills it instead of leaving wide letterbox bands.
+    val canvas: CanvasPreset = CanvasPreset.TALL,
     val timeoutMs: Long = DEFAULT_TIMEOUT_MS,
 ) {
     init {

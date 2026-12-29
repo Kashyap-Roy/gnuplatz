@@ -49,12 +49,16 @@ data class GnuplotRequest(
      * command. The user's script itself is not modified.
      */
     val navigation: PlotNavigation? = null,
+    /** Render gnuplot's SVG with the dark navy graph theme. */
+    val darkTheme: Boolean = false,
 )
 
 data class PlotNavigation(
     val viewport: PlotViewport,
     val is3D: Boolean,
     val viewMap: Boolean,
+    /** Force the grid on/off for this re-render; null keeps the script's own setting. */
+    val gridOverride: Boolean? = null,
 )
 
 /** The coordinate window of one rendered plot, in data and SVG units. */

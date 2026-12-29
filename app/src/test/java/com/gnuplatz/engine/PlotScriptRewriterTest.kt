@@ -160,6 +160,47 @@ class PlotScriptRewriterTest {
     }
 
     @Test
+    fun scriptUsesGridTracksTheLastEffectiveGridCommand() {
+        assertFalse(PlotScriptRewriter.scriptUsesGrid("plot sin(x)"))
+        assertTrue(PlotScriptRewriter.scriptUsesGrid("set grid\nplot sin(x)"))
+        assertFalse(PlotScriptRewriter.scriptUsesGrid("set grid\nunset grid\nplot sin(x)"))
+        assertTrue(PlotScriptRewriter.scriptUsesGrid("set grid; unset grid; set grid\nplot sin(x)"))
+        // Mentions inside comments or strings must not count.
+        assertFalse(PlotScriptRewriter.scriptUsesGrid("# set grid\nset title \"unset grid\"\nplot sin(x)"))
+    }
+
+    @Test
+    fun gridOverrideUnsetsOrAddsThemeStyledGrid() {
+        val off = PlotScriptRewriter.withNavigation(
+            "set grid\nplot sin(x)",
+            PlotNavigation(viewport, is3D = false, viewMap = false, gridOverride = false),
+        )!!
+        assertTrue(off.contains("unset grid; plot sin(x)"))
+
+        val onDark = PlotScriptRewriter.withNavigation(
+            "plot sin(x)",
+            PlotNavigation(viewport, is3D = false, viewMap = false, gridOverride = true),
+            darkTheme = true,
+        )!!
+        assertTrue(onDark.contains("set grid lc rgb '#334155'"))
+
+        val onLight = PlotScriptRewriter.withNavigation(
+            "plot sin(x)",
+            PlotNavigation(viewport, is3D = false, viewMap = false, gridOverride = true),
+            darkTheme = false,
+        )!!
+        assertTrue(onLight.contains("set grid lc rgb '#cbd5e1'"))
+
+        // A script that already enables grid does not need another set grid.
+        val alreadyOn = PlotScriptRewriter.withNavigation(
+            "set grid\nplot sin(x)",
+            PlotNavigation(viewport, is3D = false, viewMap = false, gridOverride = true),
+            darkTheme = true,
+        )!!
+        assertFalse(alreadyOn.contains("set grid lc rgb"))
+    }
+
+    @Test
     fun invalidViewportsAreRejected() {
         assertNull(
             PlotScriptRewriter.withNavigation(

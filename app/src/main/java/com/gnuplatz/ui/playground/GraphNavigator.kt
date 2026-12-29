@@ -132,6 +132,78 @@ object GraphNavigator {
         }
     }
 
+    /** Zoom ratio relative to the first run, shown in the Graph tab badge. */
+    fun zoomFactor(initial: PlotMetadata?, current: PlotMetadata?): Double {
+        if (initial == null || current == null) return 1.0
+        val a = initial.viewport
+        val b = current.viewport
+        val ratios = listOfNotNull(
+            spanRatio(a.xMin, a.xMax, b.xMin, b.xMax, a.xLogBase),
+            spanRatio(a.yMin, a.yMax, b.yMin, b.yMax, a.yLogBase),
+        ).filter { it.isFinite() && it > 0.0 }
+        if (ratios.isEmpty()) return 1.0
+        val factor = exp(ratios.sumOf { ln(it) } / ratios.size)
+        return if (factor.isFinite() && factor > 0.0) factor else 1.0
+    }
+
+    fun plotKindLabel(metadata: PlotMetadata): String = when {
+        !metadata.is3D -> "2D CARTESIAN"
+        metadata.viewMap -> "3D CONTOUR MAP"
+        else -> "3D SURFACE"
+    }
+
+    data class Sample(val x: Double, val y: Double)
+
+    /**
+     * Maps a tap on the fitted preview back to data coordinates using the
+     * plotted box and logarithmic axes from GPVAL metadata.
+     */
+    fun sample(
+        metadata: PlotMetadata,
+        screenX: Double,
+        screenY: Double,
+        viewportWidth: Int,
+        viewportHeight: Int,
+    ): Sample? {
+        if (metadata.is3D && !metadata.viewMap) return null
+        if (!screenX.isFinite() || !screenY.isFinite()) return null
+        if (viewportWidth <= 0 || viewportHeight <= 0) return null
+        val docWidth = metadata.documentWidth.toDouble()
+        val docHeight = metadata.documentHeight.toDouble()
+        val plotWidth = metadata.plotWidth.toDouble()
+        val plotHeight = metadata.plotHeight.toDouble()
+        if (!(docWidth > 0.0) || !(docHeight > 0.0) || !(plotWidth > 0.0) || !(plotHeight > 0.0)) return null
+        val fit = min(viewportWidth / docWidth, viewportHeight / docHeight)
+        if (!(fit > 0.0)) return null
+        val docX = docWidth / 2.0 + (screenX - viewportWidth / 2.0) / fit
+        val docY = docHeight / 2.0 + (screenY - viewportHeight / 2.0) / fit
+        val tx = (docX - metadata.plotLeft) / plotWidth
+        val ty = 1.0 - (docY - metadata.plotTop) / plotHeight
+        if (tx < 0.0 || tx > 1.0 || ty < 0.0 || ty > 1.0) return null
+        val viewport = metadata.viewport
+        val x = valueOnAxis(Axis(viewport.xMin, viewport.xMax, viewport.xLogBase), tx) ?: return null
+        val y = valueOnAxis(Axis(viewport.yMin, viewport.yMax, viewport.yLogBase), ty) ?: return null
+        return Sample(x, y)
+    }
+
+    fun formatValue(value: Double): String = format(value)
+
+    private fun spanRatio(
+        aMin: Double,
+        aMax: Double,
+        bMin: Double,
+        bMax: Double,
+        logBase: Double?,
+    ): Double? {
+        if (!(bMax > bMin)) return null
+        return if (logBase != null) {
+            if (!(aMin > 0.0) || !(aMax > 0.0) || !(bMin > 0.0) || !(bMax > 0.0)) return null
+            (ln(aMax) - ln(aMin)) / (ln(bMax) - ln(bMin))
+        } else {
+            (aMax - aMin) / (bMax - bMin)
+        }
+    }
+
     private fun scaleAxis(axis: Axis, factor: Double): Axis? {
         if (!axis.min.isFinite() || !axis.max.isFinite() || !(axis.max > axis.min)) return null
         return if (axis.logBase != null) {

@@ -23,6 +23,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -279,6 +280,7 @@ fun DataFilesSheet(
     onAdd: (name: String, content: String) -> String?,
     onUpdate: (originalName: String, newName: String, content: String) -> String?,
     onDelete: (String) -> Unit,
+    onPlot: (String) -> Unit = {},
 ) {
     var editing by remember { mutableStateOf<DataFile?>(null) }
     var adding by remember { mutableStateOf(false) }
@@ -370,6 +372,13 @@ fun DataFilesSheet(
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                     }
+                                }
+                                IconButton(
+                                    onClick = { onPlot(file.name) },
+                                    enabled = !running,
+                                    modifier = Modifier.testTag("plot-data-file-${file.name}"),
+                                ) {
+                                    Icon(Icons.Rounded.PlayArrow, contentDescription = "Plot ${file.name}")
                                 }
                                 IconButton(
                                     onClick = { editing = file },

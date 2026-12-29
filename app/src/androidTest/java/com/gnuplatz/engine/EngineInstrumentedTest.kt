@@ -52,7 +52,10 @@ class EngineInstrumentedTest {
         script: String,
         limits: EngineLimits = EngineLimits(),
         dataFiles: Map<String, ByteArray> = emptyMap(),
-    ): PlotResult = runBlocking { engine.run(GnuplotRequest(script, dataFiles, limits)) }
+        darkTheme: Boolean = false,
+    ): PlotResult = runBlocking {
+        engine.run(GnuplotRequest(script, dataFiles, limits, darkTheme = darkTheme))
+    }
 
     private fun PlotResult.success(): PlotResult.Success = when (this) {
         is PlotResult.Success -> this
@@ -124,6 +127,34 @@ class EngineInstrumentedTest {
         assertNotNull("exported PNG does not decode", bitmap)
         assertEquals(1600, bitmap.width)
         assertEquals(1200, bitmap.height)
+    }
+
+    @Test
+    fun darkThemeRendersNavyBackgroundWithStyledSeriesAndGrid() {
+        val result = runScript(
+            """
+            set title "Dark graph"
+            set grid
+            plot sin(x) title "sine", cos(x) title "cosine"
+            """.trimIndent(),
+            darkTheme = true,
+        )
+        val success = result.success()
+        val svg = success.svg.lowercase()
+        assertTrue(
+            "dark navy SVG background missing",
+            svg.contains("#0b1220") || svg.contains("rgb(11,18,32)") || svg.contains("rgb(11, 18, 32)"),
+        )
+        assertTrue(
+            "dark teal series colour missing",
+            Regex("""2dd4bf|rgb\(\s*45,\s*212,\s*191\s*\)""").containsMatchIn(svg),
+        )
+        assertTrue(
+            "dark amber second series colour missing",
+            Regex("""fbbf24|rgb\(\s*251,\s*191,\s*36\s*\)""").containsMatchIn(svg),
+        )
+        assertTrue(success.elapsedMs > 0)
+        assertNotNull("dark SVG should still carry navigation metadata", success.metadata)
     }
 
     @Test

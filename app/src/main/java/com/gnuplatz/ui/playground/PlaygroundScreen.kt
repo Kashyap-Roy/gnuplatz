@@ -1,5 +1,6 @@
 package com.gnuplatz.ui.playground
 
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
@@ -54,15 +56,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.gnuplatz.content.GnuplotExample
 import com.gnuplatz.data.RunOptions
 import com.gnuplatz.engine.PlotResult
 import com.gnuplatz.ui.components.ConfirmDialog
+import com.gnuplatz.ui.theme.ThemeToggleButton
 
 @Composable
 fun PlaygroundRoute(
     viewModel: PlaygroundViewModel,
     onOpenExamples: () -> Unit,
     onShowGraph: () -> Unit,
+    onOpenSyntax: () -> Unit = {},
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -92,6 +97,20 @@ fun PlaygroundRoute(
         onDeleteDataFile = viewModel::removeDataFile,
         onRestoreHistory = viewModel::restoreHistory,
         onOpenExamples = onOpenExamples,
+        onOpenSyntax = onOpenSyntax,
+        onInsertText = viewModel::insertTextAtCursor,
+        onPlotDataFile = { name ->
+            viewModel.plotDataFile(name)
+            if (viewModel.run()) onShowGraph()
+        },
+        onApplyTemplate = { example ->
+            viewModel.applyGeneratedScript(
+                title = example.title,
+                script = example.script,
+                dataFiles = example.dataFiles,
+                sourceLabel = "offline AI template",
+            )
+        },
     )
 }
 
@@ -113,8 +132,13 @@ fun PlaygroundScreen(
     onDeleteDataFile: (String) -> Unit,
     onRestoreHistory: (RunHistoryEntry) -> Unit,
     onOpenExamples: () -> Unit,
+    onOpenSyntax: () -> Unit = {},
+    onInsertText: (String) -> Unit = {},
+    onPlotDataFile: (String) -> Unit = {},
+    onApplyTemplate: (GnuplotExample) -> Unit = {},
 ) {
     var overflowOpen by remember { mutableStateOf(false) }
+    var showAiWrite by remember { mutableStateOf(false) }
     var showSaveDialog by remember { mutableStateOf(false) }
     var saveAsCopy by remember { mutableStateOf(false) }
     var showOptions by remember { mutableStateOf(false) }
@@ -154,6 +178,14 @@ fun PlaygroundScreen(
                     }
                 },
                 actions = {
+                    ThemeToggleButton()
+                    IconButton(
+                        onClick = { showAiWrite = true },
+                        enabled = !state.running,
+                        modifier = Modifier.testTag("ai-write-button"),
+                    ) {
+                        Icon(Icons.Rounded.AutoAwesome, contentDescription = "AI Write")
+                    }
                     IconButton(
                         onClick = {
                             if (state.openScriptId == null) {
@@ -179,6 +211,24 @@ fun PlaygroundScreen(
                         expanded = overflowOpen,
                         onDismissRequest = { overflowOpen = false },
                     ) {
+                        DropdownMenuItem(
+                            text = { Text("Cheat sheet") },
+                            onClick = {
+                                overflowOpen = false
+                                onOpenSyntax()
+                            },
+                            enabled = !state.running,
+                            modifier = Modifier.testTag("menu-cheat-sheet"),
+                        )
+                        DropdownMenuItem(
+                            text = { Text("AI Write (offline)") },
+                            onClick = {
+                                overflowOpen = false
+                                showAiWrite = true
+                            },
+                            enabled = !state.running,
+                            modifier = Modifier.testTag("menu-ai-write"),
+                        )
                         DropdownMenuItem(
                             text = { Text("Save as…") },
                             onClick = {
@@ -238,6 +288,7 @@ fun PlaygroundScreen(
                 onOpenExamples = onOpenExamples,
                 onOpenDataFiles = { showDataFiles = true },
                 onOpenOptions = { showOptions = true },
+                onInsertText = onInsertText,
             )
         }
     }
@@ -281,6 +332,19 @@ fun PlaygroundScreen(
             onAdd = onAddDataFile,
             onUpdate = onUpdateDataFile,
             onDelete = onDeleteDataFile,
+            onPlot = { name ->
+                showDataFiles = false
+                onPlotDataFile(name)
+            },
+        )
+    }
+    if (showAiWrite) {
+        AiWriteSheet(
+            onDismiss = { showAiWrite = false },
+            onApply = { example ->
+                showAiWrite = false
+                onApplyTemplate(example)
+            },
         )
     }
     if (pendingNewScript) {
@@ -325,6 +389,7 @@ private fun EditorPane(
     onOpenExamples: () -> Unit,
     onOpenDataFiles: () -> Unit,
     onOpenOptions: () -> Unit,
+    onInsertText: (String) -> Unit,
 ) {
     val statusText = when {
         state.isDirty -> "Unsaved changes"
@@ -417,6 +482,34 @@ private fun EditorPane(
                     )
                 }
             }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 2.dp)
+                    .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = "Quick keys",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(end = 4.dp),
+                )
+                quickKeys.forEachIndexed { index, (label, snippet) ->
+                    TextButton(
+                        onClick = { onInsertText(snippet) },
+                        enabled = !state.running,
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                            horizontal = 8.dp,
+                            vertical = 2.dp,
+                        ),
+                        modifier = Modifier.height(30.dp).testTag("quick-key-$index"),
+                    ) {
+                        Text(label, style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
             ScriptEditor(
                 script = state.script,
                 selectionStart = state.selectionStart,
@@ -466,3 +559,15 @@ private fun EditorPane(
         }
     }
 }
+
+private val quickKeys: List<Pair<String, String>> = listOf(
+    "plot sin(x)" to "plot sin(x)\n",
+    "set grid" to "set grid\n",
+    "set title" to "set title \"\"\n",
+    "set xlabel" to "set xlabel \"x\"\n",
+    "set ylabel" to "set ylabel \"y\"\n",
+    "set xrange" to "set xrange [-10:10]\n",
+    "with lines" to " with lines",
+    "with points" to " with points",
+    "set key" to "set key top right\n",
+)

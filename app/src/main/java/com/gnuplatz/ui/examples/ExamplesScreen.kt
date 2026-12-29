@@ -74,6 +74,7 @@ fun ExamplesScreen(onOpenExample: (GnuplotExample) -> Unit) {
                         )
                     }
                 },
+                actions = { com.gnuplatz.ui.theme.ThemeToggleButton() },
             )
         },
     ) { innerPadding ->

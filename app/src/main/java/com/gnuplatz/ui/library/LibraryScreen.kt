@@ -118,6 +118,7 @@ fun LibraryScreen(
                         )
                     }
                 },
+                actions = { com.gnuplatz.ui.theme.ThemeToggleButton() },
             )
         },
     ) { innerPadding ->

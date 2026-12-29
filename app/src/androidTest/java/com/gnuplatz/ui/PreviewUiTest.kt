@@ -13,6 +13,8 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.doubleClick
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -287,6 +289,58 @@ class PreviewUiTest {
         compose.onNodeWithTag("export-png-button").assertIsNotEnabled()
         swipeLeft()
         assertEquals(0, transforms.get())
+    }
+
+    @Test
+    fun gridInspectLegendAndDoubleTapResetAreInteractive() {
+        val gridToggles = AtomicInteger(0)
+        val resets = AtomicInteger(0)
+        val series = listOf(
+            com.gnuplatz.ui.playground.PlotSeries("damped sine", "#2dd4bf", inLegend = true),
+            com.gnuplatz.ui.playground.PlotSeries("hidden series", null, inLegend = false),
+        )
+        compose.setContent {
+            GnuplatzTheme(darkTheme = true) {
+                Box(modifier = Modifier.fillMaxSize().padding(12.dp)) {
+                    GraphPreviewPane(
+                        result = success(metadata()),
+                        running = false,
+                        onExportPng = {},
+                        modifier = Modifier.fillMaxSize(),
+                        navigable = true,
+                        atInitialView = false,
+                        gridOn = false,
+                        gridCanToggle = true,
+                        onToggleGrid = { gridToggles.incrementAndGet() },
+                        series = series,
+                        initialMetadata = metadata(),
+                        onResetView = { resets.incrementAndGet() },
+                    )
+                }
+            }
+        }
+
+        compose.onNodeWithTag("grid-toggle-button").performClick()
+        compose.waitForIdle()
+        assertEquals(1, gridToggles.get())
+        compose.onNodeWithTag("graph-zoom-factor").assertTextEquals("1.0x")
+        compose.onNodeWithTag("graph-meta").assertTextContains("2D CARTESIAN", substring = true)
+        compose.onNodeWithText("damped sine").assertExists()
+        assertTrue(
+            compose.onAllNodesWithText("hidden series").fetchSemanticsNodes().isEmpty(),
+        )
+
+        compose.onNodeWithTag("inspect-toggle-button").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Tap any point", substring = true).assertExists()
+        compose.onNodeWithContentDescription(previewDescription).performTouchInput { click(center) }
+        compose.waitForIdle()
+        compose.onNodeWithText("x = 0", substring = true).assertExists()
+        compose.onNodeWithText("y = 0", substring = true).assertExists()
+
+        compose.onNodeWithContentDescription(previewDescription).performTouchInput { doubleClick(center) }
+        compose.waitForIdle()
+        assertTrue("double tap should request a reset", resets.get() >= 1)
     }
 
     @Test

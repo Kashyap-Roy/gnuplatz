@@ -22,24 +22,30 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
 import com.gnuplatz.svg.SvgRasterizer
 import kotlin.math.abs
 import kotlin.math.min
 
 private const val MIN_VISUAL_SCALE = 0.02f
 private const val MAX_VISUAL_SCALE = 50f
+private const val DOUBLE_TAP_TIMEOUT_MS = 320L
 
 /**
  * Renders gnuplot's SVG with AndroidSVG. While a gesture is in progress the
  * current vector picture is transformed for immediate feedback; when the
  * gesture ends the accumulated scale/offset is reported so the caller can
  * re-render the real graph with the new data window and reset this transform.
+ * Taps report fitted preview pixels for Inspect, and double-tap resets view.
  */
 @Composable
 fun ZoomableSvg(
@@ -47,16 +53,20 @@ fun ZoomableSvg(
     modifier: Modifier = Modifier,
     interactive: Boolean = true,
     resetKey: Any? = svg,
+    background: Color = Color.White,
+    crosshair: Offset? = null,
+    onTap: ((Offset) -> Unit)? = null,
+    onDoubleTap: (() -> Unit)? = null,
     onGestureEnd: (scale: Float, offsetX: Float, offsetY: Float, viewportWidth: Int, viewportHeight: Int) -> Boolean =
         { _, _, _, _, _ -> false },
 ) {
     val parsed = remember(svg) { runCatching { SvgRasterizer.preparePreview(svg) } }
     val preview = parsed.getOrNull()
     if (preview == null) {
-        Box(modifier.background(Color.White)) {
+        Box(modifier.background(background)) {
             androidx.compose.material3.Text(
                 text = "This SVG could not be rendered: ${parsed.exceptionOrNull()?.message ?: "unknown error"}",
-                color = Color(0xFF7A2E2E),
+                color = if (background.luminance() < 0.5f) Color(0xFFFCA5A5) else Color(0xFF7A2E2E),
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -66,6 +76,8 @@ fun ZoomableSvg(
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
     val currentOnGestureEnd by rememberUpdatedState(onGestureEnd)
+    val currentOnTap by rememberUpdatedState(onTap)
+    val currentOnDoubleTap by rememberUpdatedState(onDoubleTap)
 
     LaunchedEffect(resetKey) {
         scale = 1f
@@ -74,12 +86,14 @@ fun ZoomableSvg(
 
     val gestureModifier = if (interactive) {
         Modifier.pointerInput(preview, interactive) {
+            var lastTapTime = 0L
+            var lastTapPosition: Offset? = null
             awaitEachGesture {
                 var zoomAccum = 1f
                 var panAccum = Offset.Zero
                 var pastTouchSlop = false
                 val touchSlop = viewConfiguration.touchSlop
-                awaitFirstDown(requireUnconsumed = false)
+                val down = awaitFirstDown(requireUnconsumed = false)
                 var canceled = false
                 do {
                     val event = awaitPointerEvent()
@@ -124,6 +138,22 @@ fun ZoomableSvg(
                         scale = 1f
                         offset = Offset.Zero
                     }
+                } else if (!canceled) {
+                    val pos = down.position
+                    val now = System.currentTimeMillis()
+                    val prior = lastTapPosition
+                    val isDoubleTap = prior != null &&
+                        now - lastTapTime <= DOUBLE_TAP_TIMEOUT_MS &&
+                        (pos - prior).getDistance() <= 48.dp.toPx()
+                    if (isDoubleTap) {
+                        lastTapPosition = null
+                        lastTapTime = 0L
+                        currentOnDoubleTap?.invoke()
+                    } else {
+                        lastTapPosition = pos
+                        lastTapTime = now
+                        currentOnTap?.invoke(pos)
+                    }
                 }
             }
         }
@@ -134,7 +164,7 @@ fun ZoomableSvg(
     Canvas(
         modifier = modifier
             .clipToBounds()
-            .background(Color.White)
+            .background(background)
             .semantics { contentDescription = "Gnuplot graph preview. Pinch to zoom and drag to pan." }
             .then(gestureModifier),
     ) {
@@ -149,6 +179,14 @@ fun ZoomableSvg(
             drawIntoCanvas { canvas ->
                 canvas.nativeCanvas.drawPicture(preview.picture)
             }
+        }
+        crosshair?.let { point ->
+            val accent = Color(0xFF2DD4BF)
+            val dash = PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 5.dp.toPx()))
+            drawLine(accent.copy(alpha = 0.65f), Offset(0f, point.y), Offset(size.width, point.y), 1.dp.toPx(), pathEffect = dash)
+            drawLine(accent.copy(alpha = 0.65f), Offset(point.x, 0f), Offset(point.x, size.height), 1.dp.toPx(), pathEffect = dash)
+            drawCircle(Color.White, radius = 5.dp.toPx(), center = point)
+            drawCircle(accent, radius = 5.dp.toPx(), center = point, style = Stroke(2.dp.toPx()))
         }
     }
 }
