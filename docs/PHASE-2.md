@@ -1,6 +1,7 @@
 # Phase 2 verification record - Playground
 
-Date: 2026-12-27
+Date: 2026-12-29 (initial Phase 2 record 2026-12-27; updated with the live
+Graph tab follow-up)
 Scope: Phase 2 only (the offline script playground on top of the Phase 1
 engine). Phases 3-6 are not started.
 
@@ -12,7 +13,7 @@ performed in this environment.
 
 | Area | Implementation |
 | --- | --- |
-| App shell | `ui/GnuplatzApp.kt`: Material 3 bottom navigation with Playground, Examples, Library and Syntax tabs; Navigation Compose `NavHost`; activity-scoped shared `PlaygroundViewModel`; IME padding kept for the editor. |
+| App shell | `ui/GnuplatzApp.kt`: Material 3 bottom navigation with **Playground**, **Graph**, Examples, Library and Syntax tabs; Navigation Compose `NavHost`; activity-scoped shared `PlaygroundViewModel`; IME padding kept for the editor; root lifecycle observer flushes drafts on `ON_STOP`. |
 | Script editor | `ui/playground/ScriptEditor.kt` + `GnuplotSyntax.kt`: monospace `BasicTextField`, pure-Kotlin tokenizer for comments, strings, numbers, commands, keywords and function calls, identity offset mapping, compiler-error line background. |
 | Undo / redo | `ui/playground/EditHistory.kt`: bounded (100 entries) undo/redo stack that coalesces typing bursts inside an 800 ms window; snippet insertion, history restore and load actions create barriers. |
 | Examples | `content/BuiltInExamples.kt` + `ui/examples/ExamplesScreen.kt`: 16 scripts in 6 categories. Four data examples carry attached data files. Opening while dirty requires confirmation. |
@@ -23,20 +24,37 @@ performed in this environment.
 | Saved-script library | `data/ScriptEntity.kt`, `ScriptDao.kt`, `GnuplatzDatabase.kt`, `ScriptRepository.kt`, `ui/library/*`: Room v1 database `gnuplatz.db`, flow-ordered by `updatedAt DESC, id DESC`; save, save-as, open, rename and delete with confirmation. |
 | Dirty state and guards | `PlaygroundUiState.isDirty` compares title, script and data files against the loaded/saved baseline. Confirmations guard New script, opening an example, opening a library script and restoring run history. |
 | Draft persistence | `data/PlaygroundDraft.kt` + `PlaygroundViewModel.kt`: SharedPreferences draft (`gnuplatz_playground_draft`) stores title, script, data files, run options, open script id, cursor and baseline; saved after a 250 ms debounce, immediately on loads/saves, flushed on lifecycle `ON_STOP` and cleared ViewModel. |
-| Preview and export | `ui/playground/GraphPreviewPane.kt` reuses `ZoomableSvg` and `SvgRasterizer`: pinch zoom 1x-8x, pan, reset, stale badge, warnings dialog, typed errors with expandable raw output, PNG export at 1600 px through `CreateDocument("image/png")`. |
-| Themes / layouts | Light and dark Material 3 themes; phones use stacked editor/preview weights and widths >= 840 dp use a two-column editor/preview layout. |
+| Graph navigation | `engine/EngineMetadata.kt`, `engine/PlotScriptRewriter.kt`, `ui/playground/GraphNavigator.kt`: captures `GPVAL_*` view/axis/terminal metadata through a sentinel epilogue and strips it from warnings/errors; rewrites the single plot command with same-line range/view overrides (and removes inline plot ranges) for a fresh gnuplot run; 2D zoom/pan in linear or log space, time axes in epochs, 3D rotation/volume zoom and 2D pan for `set view map`; reset restores the first run's view metadata; navigation reruns never add history entries, reject concurrent runs and preserve the old graph on failure; rewritten scripts are re-validated against the 256 KiB limit. Multiplot and multiple-plot-command scripts are non-navigable. |
+| Preview and export | `ui/playground/GraphScreen.kt` + `GraphPreviewPane.kt` reuse `ZoomableSvg` and `SvgRasterizer`: live axis/view range label, zoom out/in and reset buttons, transient gesture feedback with snap-back, updating progress and disabled controls while running, stale "Earlier run" badge, warnings dialog, typed errors with expandable raw output, PNG export at 1600 px through `CreateDocument("image/png")`. |
+| Themes / layouts | Light and dark Material 3 themes. Playground is a full-width script editor; Graph is a separate full-width graph tab, so gestures never compete with editor scrolling on phones or tablets. |
 
 ## 2. State and data flow
 
 - `PlaygroundUiState` in `PlaygroundViewModel.kt` is the single source of truth
   for the working draft: title, script, data files, options, open library id,
-  selection, baseline, running flag, last run snapshot, history and undo/redo
-  flags. `isDirty` and `previewIsStale` are derived from it.
+  selection, baseline, running flag, last run snapshot, navigation state
+  (`graphRevision`, `graphNavigable`, `graphAtInitialView`), history and
+  undo/redo flags. `isDirty` and `previewIsStale` are derived from it.
 - A run captures an immutable `RunSnapshot` (script, data files, options) before
-  launching `AndroidGnuplotEngine.run` on `viewModelScope`. The preview becomes
-  stale when the editor no longer matches the snapshot; the previous result
-  stays visible with an "Earlier run" badge instead of disappearing.
-- `RunHistoryEntry` stores the same inputs plus success/outcome, never the SVG.
+  launching `AndroidGnuplotEngine.run` on `viewModelScope`. The first successful
+  run stores its `PlotMetadata` as `RunSnapshot.initialMetadata`; the Graph tab
+  becomes the post-run destination and the editor becomes stale when it no
+  longer matches the snapshot while the previous result stays visible with an
+  "Earlier run" badge.
+- A graph navigation gesture or button produces a new `PlotViewport` from the
+  current metadata (or the stored initial metadata for reset), creates a
+  `PlotNavigation` request and reruns the engine without adding a history entry.
+  On success the result replaces `lastRun` while keeping `initialMetadata`; on
+  failure the previous graph is kept and a message is emitted to the Graph
+  snackbar. `graphRevision` increments after each navigation attempt so the SVG
+  view resets its transient gesture transform.
+- Engine metadata is parsed by `EngineMetadata` after every run and stripped
+  from warning/error text. `PlotScriptRewriter` locates the single plot command,
+  preserves line numbers, inserts overrides before the command on the same line
+  and removes conflicting inline range groups; non-single-plot scripts are
+  rejected as non-navigable.
+- `RunHistoryEntry` stores the same inputs plus success/outcome, never the SVG;
+  navigation reruns are deliberately excluded from history.
 - Data-file names and total UTF-8 size are validated in the ViewModel before
   state changes, again before running, and again by the engine. The draft
   codec tolerates malformed stored JSON by falling back to an empty list.
@@ -45,7 +63,10 @@ performed in this environment.
 
 ## 3. Phase 1 engine and security preservation
 
-Phase 2 did not modify the engine, native sources, patch, or native binaries.
+Phase 2 did not modify the native gnuplot sources, patch, or native binaries.
+The Kotlin engine wrapper now appends a managed metadata epilogue to each run
+and injects range/view overrides for graph navigation, both inside the same
+sandbox run directory and limits.
 
 | Item | Value |
 | --- | --- |
@@ -55,7 +76,9 @@ Phase 2 did not modify the engine, native sources, patch, or native binaries.
 
 `python native\verify-elf.py` still reports both files as ELF64 PIE with three
 LOAD segments aligned to `0x4000` and `NEEDED` only `libc.so`, `libdl.so`,
-`libm.so`. All 16 `EngineInstrumentedTest` cases pass unchanged.
+`libm.so`. All 16 original `EngineInstrumentedTest` cases pass unchanged; 10
+additional cases exercise real-engine metadata capture and graph navigation
+through the same sandbox.
 
 Additional preservation checks:
 
@@ -96,14 +119,17 @@ Toolchain: JDK 17.0.21.1+2, Gradle 8.9, Android Gradle Plugin 8.7.3, Kotlin
 
 ## 5. Automated test results
 
-### JVM unit tests - 32/32 passed
+### JVM unit tests - 55/55 passed
 
 `app/build/test-results/testDebugUnitTest/` reports:
 
 | Class | Tests | Result |
 | --- | --- | --- |
 | `com.gnuplatz.engine.EngineErrorMapperTest` | 13 | 0 failures, 0 errors |
+| `com.gnuplatz.engine.EngineMetadataTest` | 5 | 0 failures, 0 errors |
+| `com.gnuplatz.engine.PlotScriptRewriterTest` | 8 | 0 failures, 0 errors |
 | `com.gnuplatz.playground.GnuplotSyntaxTest` | 6 | 0 failures, 0 errors |
+| `com.gnuplatz.playground.GraphNavigatorTest` | 10 | 0 failures, 0 errors |
 | `com.gnuplatz.playground.PlaygroundLogicTest` | 13 | 0 failures, 0 errors |
 
 `PlaygroundLogicTest` covers data-file name rules and reserved/case-insensitive
@@ -111,21 +137,30 @@ collisions, UTF-8 byte totals and the 2 MiB boundary, JSON round-trip and
 malformed input, byte formatting, all canvas/timeout presets and invalid stored
 values, title validation, undo coalescing/redo/bounds/barriers, the fit-example
 guard and catalogue invariants for all examples and reference snippets.
+`EngineMetadataTest` covers linear 2D/3D/map metadata, plot-box conversion, log
+axis detection, invalid metadata rejection and managed block stripping.
+`PlotScriptRewriterTest` covers navigability of the 16 examples, multiplot /
+multiple-plot / replot rejection, same-line override insertion preserving line
+count, inline range stripping, semicolons, comments/quotes/continuations and
+exact number formatting. `GraphNavigatorTest` covers linear and log-space zoom,
+pan and pinch mapping through the plot box, letterboxing, 3D volume zoom and
+rotation wrap, map-view dispatch, invalid inputs, range labels and same-view
+detection.
 
-### Instrumented tests - 26/26 passed
+### Instrumented tests - 43/43 passed
 
 `app/build/outputs/androidTest-results/connected/debug/` for the final run
-reports `tests=26 failures=0 errors=0 skipped=0` on the API 37 x86_64 AVD.
+reports `tests=43 failures=0 errors=0 skipped=0` on the API 37 x86_64 AVD.
 
 | Class | Tests | What it verifies |
 | --- | --- | --- |
-| `EngineInstrumentedTest` | 16 | Unchanged Phase 1 engine/sandbox suite: real SVG, error lines, limits, isolation, shell/file blocking, SVG-only and version metadata. |
-| `PreviewUiTest` | 1 | Compose pinch zoom (160 -> 480 px), pan changes rendered pixels, reset returns to 1.0x. |
+| `EngineInstrumentedTest` | 26 | The 16-test Phase 1 engine/sandbox suite plus real-engine metadata capture/stripping, explicit 2D re-ranging, inline plot-range overrides, log/time/polar/parametric navigation, 3D surface rotation/zoom, contour-map 2D pan, multiplot/multi-command/plotless rejection and rewritten-script size limits. |
+| `PreviewUiTest` | 4 | Live range labels, button callbacks, gesture pan/pinch capture, accepted and refused transform snap-back, reset-key re-rendering, disabled non-navigable controls, running/updating/stale states, and 3D/map hints and z-range display. |
 | `EngineDemoFlowTest` | 1 | Opens Damped oscillation from the Examples tab, pins Standard/5 s options, runs with the real engine, exports through DocumentsUI, reads back a 1600 x 1200 PNG. |
 | `BuiltInExamplesInstrumentedTest` | 1 | Runs every one of the 16 examples through `AndroidGnuplotEngine`, validates SVG root/size via AndroidSVG and asserts no run directories leak. |
 | `ScriptRepositoryInstrumentedTest` | 1 | In-memory Room round-trip for create, update, rename, delete, missing-id failures and newest-first observation. |
-| `PlaygroundViewModelInstrumentedTest` | 1 | Fresh-draft seed, typing undo/redo, snippet insert barrier, data-file validation/rename/size limit, run with data file and Square/3 s options, stale preview, save-as in Room, history restore plus undo, draft flush and restore into a fresh ViewModel. |
-| `PlaygroundUiFlowTest` | 5 | Save/rename/open/delete via Library; add/edit data file then run; dirty confirmation before opening an example; run history restore; Syntax category filter and snippet insertion at the cursor. |
+| `PlaygroundViewModelInstrumentedTest` | 3 | Fresh-draft seed, typing undo/redo, snippet insert barrier, data-file validation/rename/size limit, run with data file and Square/3 s options, stale preview, save-as in Room, history restore plus undo, draft flush and restore into a fresh ViewModel; zoom-out reruns without history entries with baseline metadata preserved, reset restores the initial range, concurrent navigation is rejected, and a failed navigation keeps the old graph and emits a message. |
+| `PlaygroundUiFlowTest` | 7 | Save/rename/open/delete via Library; add/edit data file then run; dirty confirmation before opening an example; run history restore; Syntax category filter and snippet insertion at the cursor; Graph tab zoom-out/gestures/reset with real re-renders and pixel changes; non-navigable multiplot disables controls and shows the explanation. |
 
 Instrumented tests clean up their run directories, exported Downloads file,
 saved test scripts and draft preferences. Test scripts use unique titles where
@@ -139,8 +174,8 @@ run:
 | Item | Value |
 | --- | --- |
 | APK | `app/build/outputs/apk/debug/app-debug.apk` |
-| SHA-256 | `7d543c4187c76f0febd739138548d3d10a3d8e6f871d409302acc1488d238dee` |
-| Size | 18,546,011 bytes |
+| SHA-256 | `06edb46fdeedece7f6daed203f4211bfde8ac5b017b0267265ef54ae39953428` |
+| Size | 18,508,171 bytes |
 | `aapt2 dump badging` | `package com.gnuplatz.app versionCode=2 versionName=0.2.0-phase2`; `minSdkVersion:'26'`; `targetSdkVersion:'35'`; `native-code: 'arm64-v8a' 'x86_64'` |
 | `aapt2 dump permissions` | only the AndroidX-generated `DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`; no INTERNET or storage permission |
 
@@ -166,19 +201,31 @@ Captured from the installed debug APK on the API 37 x86_64 emulator
 
 | File | What it shows |
 | --- | --- |
-| `phase2-playground-light.png` | Light Playground after running Damped oscillation: syntax-coloured script, compact Examples/Data/options toolbar, Run, zoomed preview controls, 1.0x badge, reset and PNG, sandbox limits line. |
-| `phase2-playground-dark.png` | Same rendered preview in dark theme (background RGB 16, 21, 18). |
+| `phase2-playground-light.png` | Light Playground after loading Damped oscillation: script-only editor with the updated graph hint, Examples/Data/options toolbar, Run and the five-tab bottom bar. |
+| `phase2-playground-dark.png` | Same Playground in dark theme (background RGB 16, 21, 18). |
+| `phase2-graph-2d.png` | Graph tab with the Damped oscillation, live range label `x -10..10 · y -8..6`, zoom/reset controls and PNG export. |
+| `phase2-graph-zoom-out.png` | Same graph after pressing Zoom out: gnuplot reran with `x -12.5..12.5 · y -9.75..7.75` and rendered a wider view. |
+| `phase2-graph-3d.png` | 3D saddle surface in the Graph tab with x/y/z range label and rotate/zoom hint. |
+| `phase2-graph-3d-rotated.png` | Same 3D surface after a drag rotated `GPVAL_VIEW_ROT_X`/`ROT_Z` and reran gnuplot. |
+| `phase2-graph-contour.png` | `set view map` contour map rendered in the Graph tab. |
+| `phase2-graph-contour-pan.png` | Contour map after a drag panned its x range in 2D to `x -4.958..15.04`. |
+| `phase2-graph-dark.png` | Graph tab in dark theme. |
 | `phase2-examples.png` | Examples tab with category chips and example cards (title, summary, Open). |
 | `phase2-syntax.png` | Syntax tab with category chips, monospace snippet cards and Insert buttons. |
 | `phase2-library.png` | Library tab with a saved script card, updated timestamp, script preview, rename/delete icons and Open. |
-| `phase2-data-files.png` | Data files bottom sheet showing usage (`0 B of 2 MiB`), guidance and Add button. |
+| `phase2-data-files.png` | Data files bottom sheet showing usage (`0 file(s) · 0 B of 2 MiB`), guidance and Add button. |
 | `phase2-run-options.png` | Run options dialog with the four canvas presets and 3 s / 5 s / 10 s time limits. |
 | `phase2-run-history.png` | Run history sheet showing a successful run with time, canvas, timeout, elapsed time and Restore. |
 
-Manual proof flow on the emulator also saved "Damped oscillation" through the
-Playground Save dialog, confirmed it appeared in Library, and opened the Data,
-Run options and Run history sheets. The automated `EngineDemoFlowTest`
-separately re-verifies the full PNG export path.
+Manual proof flow on the emulator: ran Damped oscillation from Playground
+(Run opened Graph), pressed Zoom out and observed the range label change from
+`x -10..10 · y -8..6` to `x -12.5..12.5 · y -9.75..7.75` with a newly rendered
+SVG, reset to the initial view, then opened the 3D saddle example, dragged to
+rotate and pressed Zoom in to get `x -1.6..1.6 · y -1.6..1.6 · z -3.2..3.2`,
+and panned the contour map example from `x -10..10` to `x -4.958..15.04`.
+Saved Damped oscillation through the Playground Save dialog and confirmed it
+appeared in Library; opened Data, Run options and Run history sheets. The
+automated `EngineDemoFlowTest` separately re-verifies the full PNG export path.
 
 ## 8. Known limitations and deferred work
 
@@ -199,7 +246,11 @@ separately re-verifies the full PNG export path.
 7. **SVG is the only output terminal** and extra file writes are blocked by the
    sandbox; scripts requesting extra output files fail closed. The fit example
    demonstrates the supported `set fit nologfile` pattern.
-8. **No adversarial security audit.** The Phase 1 sandbox threat notes still
+8. **Graph navigation requires a single plot command.** Multiplot dashboards
+   and scripts containing more than one `plot`/`splot` command render normally
+   but keep the fitted static view with zoom/pan controls disabled; navigation
+   also reruns the script within the same 5/10 s and log limits.
+9. **No adversarial security audit.** The Phase 1 sandbox threat notes still
    apply. Server-side Cloud Run sandboxing remains deferred.
 
 ## 9. Phase 2 sign-off checklist
@@ -213,9 +264,14 @@ separately re-verifies the full PNG export path.
 - [x] Room-backed saved-script library: save, save-as, open, rename, delete
 - [x] Draft autosave, flush on stop and restore into a fresh ViewModel
 - [x] Dirty-change confirmations for example, library, new script and history
+- [x] Live Graph tab: real range/view navigation for 2D, log, time, 3D, map
+      contour, polar and parametric plots; reset, updating state and failure
+      preservation
 - [x] Zoom/pan preview, stale badge, warnings/errors and PNG export through SAF
-- [x] Phase 1 engine/sandbox/native hashes and 16 engine tests preserved
+- [x] Phase 1 engine/sandbox/native hashes and 16 original engine tests
+      preserved; native binaries/patch unchanged
 - [x] Licences updated and packaged; no new network/storage permissions
-- [x] JVM 32/32, instrumented 26/26, proof screenshots light/dark and feature UI
+- [x] JVM 55/55, instrumented 43/43, refreshed proof screenshots light/dark and
+      Graph navigation states
 - [ ] arm64 execution on hardware / API 26 device run (not possible here)
 - [ ] Firebase/backend, matching, competitions, updater (later phases)

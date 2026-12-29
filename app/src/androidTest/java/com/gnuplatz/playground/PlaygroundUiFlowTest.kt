@@ -2,8 +2,13 @@ package com.gnuplatz.playground
 
 import android.app.Application
 import android.content.Context
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
@@ -15,14 +20,20 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.pinch
+import androidx.compose.ui.test.swipeLeft
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.gnuplatz.app.MainActivity
+import com.gnuplatz.content.BuiltInExamples
 import com.gnuplatz.data.GnuplatzDatabase
 import com.gnuplatz.data.ScriptRepository
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -149,6 +160,10 @@ class PlaygroundUiFlowTest {
             timeoutMillis = 20_000L,
         )
         compose.onNodeWithContentDescription(previewDescription).assertExists()
+        // The graph opens on its own tab, separate from the script editor.
+        compose.onNodeWithTag("script-editor").assertDoesNotExist()
+        compose.onNodeWithTag("nav-playground").performClick()
+        compose.waitUntilAtLeastOneExists(hasTestTag("script-editor"), timeoutMillis = 5_000L)
     }
 
     @OptIn(ExperimentalTestApi::class)
@@ -184,13 +199,25 @@ class PlaygroundUiFlowTest {
             timeoutMillis = 20_000L,
         )
 
+        // Return to the Playground to edit, then open the separate Graph tab to
+        // see the earlier run marked stale.
+        compose.onNodeWithTag("nav-playground").performClick()
+        compose.waitUntilAtLeastOneExists(hasTestTag("script-editor"), timeoutMillis = 5_000L)
         compose.onNodeWithTag("script-editor").performTextReplacement("plot cos(x)\n")
+        compose.waitForIdle()
+        compose.onNodeWithTag("nav-graph").performClick()
         compose.waitUntilAtLeastOneExists(hasText("Earlier run"), timeoutMillis = 5_000L)
+
+        compose.onNodeWithTag("nav-playground").performClick()
+        compose.waitUntilAtLeastOneExists(hasTestTag("run-button"), timeoutMillis = 5_000L)
         compose.onNodeWithTag("run-button").performClick()
+        compose.waitUntilAtLeastOneExists(hasContentDescription(previewDescription), timeoutMillis = 20_000L)
         compose.waitUntil(timeoutMillis = 20_000L) {
             compose.onAllNodesWithText("Earlier run").fetchSemanticsNodes().isEmpty()
         }
 
+        compose.onNodeWithTag("nav-playground").performClick()
+        compose.waitUntilAtLeastOneExists(hasTestTag("more-actions"), timeoutMillis = 5_000L)
         compose.onNodeWithTag("more-actions").performClick()
         compose.waitUntilAtLeastOneExists(hasTestTag("menu-run-history"), timeoutMillis = 5_000L)
         compose.onNodeWithTag("menu-run-history").performClick()
@@ -217,5 +244,118 @@ class PlaygroundUiFlowTest {
         compose.waitForIdle()
         compose.onNodeWithTag("script-editor")
             .assertTextContains("plot sin(x)", substring = true)
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    private fun runAndOpenGraph(script: String) {
+        compose.onNodeWithTag("script-editor").performTextReplacement(script)
+        compose.waitForIdle()
+        compose.onNodeWithTag("run-button").performClick()
+        compose.waitUntilAtLeastOneExists(
+            hasContentDescription(previewDescription),
+            timeoutMillis = 20_000L,
+        )
+        compose.waitForIdle()
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    private fun waitForExactRange(label: String) {
+        compose.waitUntilAtLeastOneExists(hasText(label), timeoutMillis = 20_000L)
+        compose.waitForIdle()
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    private fun waitForRangeToLeave(label: String) {
+        compose.waitUntil(timeoutMillis = 20_000L) {
+            compose.onAllNodesWithText(label).fetchSemanticsNodes().isEmpty()
+        }
+        compose.waitForIdle()
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun graphTabZoomsOutGesturesAndResetsWithRealRerenders() {
+        startNewScript()
+        runAndOpenGraph("set xrange [-2:2]\nset yrange [-2:2]\nplot sin(x) with lines\n")
+        val initialLabel = "x -2..2 · y -2..2"
+        val zoomedLabel = "x -2.5..2.5 · y -2.5..2.5"
+        waitForExactRange(initialLabel)
+        compose.onNodeWithContentDescription("Reset view").assertIsNotEnabled()
+        val initialImage = compose.onNodeWithContentDescription(previewDescription)
+            .captureToImage()
+            .asAndroidBitmap()
+
+        // Zooming out asks gnuplot for a wider axis window and re-renders.
+        compose.onNodeWithContentDescription("Zoom out").performClick()
+        waitForExactRange(zoomedLabel)
+        compose.onNodeWithContentDescription("Reset view").assertIsEnabled()
+        compose.onNodeWithContentDescription("Zoom in").assertIsEnabled()
+        val zoomedImage = compose.onNodeWithContentDescription(previewDescription)
+            .captureToImage()
+            .asAndroidBitmap()
+        assertFalse("zooming out must visibly change the graph", initialImage.sameAs(zoomedImage))
+
+        compose.onNodeWithContentDescription("Reset view").performClick()
+        waitForExactRange(initialLabel)
+        compose.onNodeWithContentDescription("Reset view").assertIsNotEnabled()
+        val resetImage = compose.onNodeWithContentDescription(previewDescription)
+            .captureToImage()
+            .asAndroidBitmap()
+        assertFalse("reset must restore the initial graph", resetImage.sameAs(zoomedImage))
+
+        // Pinching the graph triggers a real re-render around the pinch center.
+        compose.onNodeWithContentDescription(previewDescription).performTouchInput {
+            val c = center
+            pinch(
+                start0 = c + Offset(-80f, 0f),
+                end0 = c + Offset(-200f, 0f),
+                start1 = c + Offset(80f, 0f),
+                end1 = c + Offset(200f, 0f),
+                durationMillis = 400L,
+            )
+        }
+        waitForRangeToLeave(initialLabel)
+        compose.onNodeWithContentDescription("Reset view").assertIsEnabled()
+        val pinchedImage = compose.onNodeWithContentDescription(previewDescription)
+            .captureToImage()
+            .asAndroidBitmap()
+        assertFalse("pinching must visibly change the graph", resetImage.sameAs(pinchedImage))
+
+        compose.onNodeWithContentDescription("Reset view").performClick()
+        waitForExactRange(initialLabel)
+
+        // Dragging pans the axis window, also via a fresh gnuplot render.
+        compose.onNodeWithContentDescription(previewDescription).performTouchInput {
+            swipeLeft(startX = right - 40f, endX = left + 40f, durationMillis = 300L)
+        }
+        waitForRangeToLeave(initialLabel)
+        compose.onNodeWithContentDescription("Reset view").assertIsEnabled()
+        val pannedImage = compose.onNodeWithContentDescription(previewDescription)
+            .captureToImage()
+            .asAndroidBitmap()
+        assertFalse("dragging must visibly pan the graph", resetImage.sameAs(pannedImage))
+
+        compose.onNodeWithContentDescription("Reset view").performClick()
+        waitForExactRange(initialLabel)
+        compose.onNodeWithContentDescription("Reset view").assertIsNotEnabled()
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun nonNavigableScriptDisablesGraphNavigationControls() {
+        startNewScript()
+        val multiplot = BuiltInExamples.find("multiplot-dashboard")!!.script
+        runAndOpenGraph(multiplot)
+        compose.waitUntilAtLeastOneExists(
+            hasText("Zoom and pan need a single plot script.", substring = true),
+            timeoutMillis = 10_000L,
+        )
+        compose.onNodeWithTag("graph-range").assertExists()
+        compose.onNodeWithContentDescription("Zoom out").assertIsNotEnabled()
+        compose.onNodeWithContentDescription("Zoom in").assertIsNotEnabled()
+        compose.onNodeWithContentDescription("Reset view").assertIsNotEnabled()
+        assertTrue(
+            compose.onAllNodesWithTag("graph-updating").fetchSemanticsNodes().isEmpty(),
+        )
     }
 }

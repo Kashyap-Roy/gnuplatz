@@ -43,7 +43,62 @@ data class GnuplotRequest(
     /** Relative data files made available read-only inside the run directory. */
     val dataFiles: Map<String, ByteArray> = emptyMap(),
     val limits: EngineLimits = EngineLimits(),
+    /**
+     * When set, the engine re-renders the script with these explicit axis
+     * ranges (and 3D view angles) injected immediately before the plot
+     * command. The user's script itself is not modified.
+     */
+    val navigation: PlotNavigation? = null,
 )
+
+data class PlotNavigation(
+    val viewport: PlotViewport,
+    val is3D: Boolean,
+    val viewMap: Boolean,
+)
+
+/** The coordinate window of one rendered plot, in data and SVG units. */
+data class PlotViewport(
+    val xMin: Double,
+    val xMax: Double,
+    val yMin: Double,
+    val yMax: Double,
+    val zMin: Double? = null,
+    val zMax: Double? = null,
+    val rotX: Double = 60.0,
+    val rotZ: Double = 30.0,
+    val viewScale: Double = 1.0,
+    val viewZScale: Double = 1.0,
+    val xLogBase: Double? = null,
+    val yLogBase: Double? = null,
+    val zLogBase: Double? = null,
+) {
+    val xSpan: Double get() = xMax - xMin
+    val ySpan: Double get() = yMax - yMin
+    val zSpan: Double? get() = if (zMin != null && zMax != null) zMax - zMin else null
+}
+
+/**
+ * Axes and geometry captured from gnuplot's GPVAL_* variables after a run.
+ * The plot box is expressed in SVG/document pixels so gestures can be mapped
+ * back to the data coordinates gnuplot actually drew.
+ */
+data class PlotMetadata(
+    val is3D: Boolean,
+    val viewMap: Boolean,
+    val viewport: PlotViewport,
+    val plotLeft: Float,
+    val plotRight: Float,
+    val plotTop: Float,
+    val plotBottom: Float,
+    val documentWidth: Float,
+    val documentHeight: Float,
+) {
+    val plotWidth: Float get() = plotRight - plotLeft
+    val plotHeight: Float get() = plotBottom - plotTop
+
+    fun withViewport(viewport: PlotViewport): PlotMetadata = copy(viewport = viewport)
+}
 
 enum class EngineErrorKind {
     INVALID_INPUT,
@@ -74,6 +129,7 @@ sealed interface PlotResult {
         val svg: String,
         val elapsedMs: Long,
         val warnings: List<String> = emptyList(),
+        val metadata: PlotMetadata? = null,
     ) : PlotResult
 
     data class Failure(val error: EngineError) : PlotResult

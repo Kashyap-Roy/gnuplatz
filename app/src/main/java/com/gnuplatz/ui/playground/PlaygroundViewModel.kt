@@ -19,7 +19,11 @@ import com.gnuplatz.engine.AndroidGnuplotEngine
 import com.gnuplatz.engine.EngineError
 import com.gnuplatz.engine.EngineErrorKind
 import com.gnuplatz.engine.GnuplotRequest
+import com.gnuplatz.engine.PlotMetadata
+import com.gnuplatz.engine.PlotNavigation
 import com.gnuplatz.engine.PlotResult
+import com.gnuplatz.engine.PlotScriptRewriter
+import com.gnuplatz.engine.PlotViewport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -39,6 +43,8 @@ data class RunSnapshot(
     val dataFiles: List<DataFile>,
     val options: RunOptions,
     val result: PlotResult,
+    val initialMetadata: PlotMetadata? = null,
+    val navigable: Boolean = false,
 )
 
 /** Session-only run history entry. SVG output is deliberately not retained. */
@@ -70,7 +76,24 @@ data class PlaygroundUiState(
     val canUndo: Boolean = false,
     val canRedo: Boolean = false,
     val initialized: Boolean = false,
+    val graphRevision: Int = 0,
 ) {
+    val graphSuccess: PlotResult.Success?
+        get() = lastRun?.result as? PlotResult.Success
+
+    val graphMetadata: PlotMetadata?
+        get() = graphSuccess?.metadata
+
+    val graphNavigable: Boolean
+        get() = lastRun?.navigable == true && graphMetadata != null
+
+    val graphAtInitialView: Boolean
+        get() {
+            val initial = lastRun?.initialMetadata?.viewport ?: return true
+            val current = graphMetadata?.viewport ?: return true
+            return GraphNavigator.sameView(current, initial)
+        }
+
     /** True when the editor differs from the last loaded or saved library state. */
     val isDirty: Boolean
         get() = title != baselineTitle ||
@@ -410,16 +433,17 @@ class PlaygroundViewModel(application: Application) : AndroidViewModel(applicati
         scheduleDraftSave()
     }
 
-    fun run() {
+    /** Starts a run and returns true when it was launched. */
+    fun run(): Boolean {
         val current = _state.value
-        if (current.running) return
+        if (current.running) return false
         if (current.script.isBlank()) {
             emit("The script is empty. Add a command such as: plot sin(x)")
-            return
+            return false
         }
         DataFileRules.validateTotalBytes(current.dataFiles)?.let {
             emit(it)
-            return
+            return false
         }
         val request = GnuplotRequest(
             script = current.script,
@@ -441,12 +465,16 @@ class PlaygroundViewModel(application: Application) : AndroidViewModel(applicati
                     ),
                 )
             }
+            val metadata = (result as? PlotResult.Success)?.metadata
+            val navigable = metadata != null && PlotScriptRewriter.analyze(current.script).navigable
             val snapshot = RunSnapshot(
                 title = current.title,
                 script = current.script,
                 dataFiles = current.dataFiles,
                 options = current.options,
                 result = result,
+                initialMetadata = metadata,
+                navigable = navigable,
             )
             val outcome = when (result) {
                 is PlotResult.Success -> buildString {
@@ -470,9 +498,94 @@ class PlaygroundViewModel(application: Application) : AndroidViewModel(applicati
                     running = false,
                     lastRun = snapshot,
                     history = (listOf(entry) + state.history).take(MAX_HISTORY),
+                    graphRevision = state.graphRevision + 1,
                 )
             }
         }
+        return true
+    }
+
+    // ---- Live graph navigation ------------------------------------------
+
+    fun zoomGraphIn(): Boolean = navigateGraph { metadata -> GraphNavigator.zoom(metadata, ZOOM_STEP) }
+
+    fun zoomGraphOut(): Boolean = navigateGraph { metadata -> GraphNavigator.zoom(metadata, 1.0 / ZOOM_STEP) }
+
+    fun panZoomGraph(
+        scale: Double,
+        offsetX: Double,
+        offsetY: Double,
+        viewportWidth: Int,
+        viewportHeight: Int,
+    ): Boolean = navigateGraph { metadata ->
+        GraphNavigator.transform(metadata, scale, offsetX, offsetY, viewportWidth, viewportHeight)
+    }
+
+    fun resetGraphView(): Boolean = navigateGraph { snapshot, _ ->
+        snapshot.initialMetadata?.viewport
+    }
+
+    private fun navigateGraph(compute: (PlotMetadata) -> PlotViewport?): Boolean =
+        navigateGraph { _, metadata -> compute(metadata) }
+
+    private fun navigateGraph(compute: (RunSnapshot, PlotMetadata) -> PlotViewport?): Boolean {
+        val current = _state.value
+        if (current.running) return false
+        val snapshot = current.lastRun ?: return false
+        if (!snapshot.navigable) return false
+        val success = snapshot.result as? PlotResult.Success ?: return false
+        val metadata = success.metadata ?: return false
+        val target = compute(snapshot, metadata) ?: return false
+        if (GraphNavigator.sameView(metadata.viewport, target)) return false
+        val request = GnuplotRequest(
+            script = snapshot.script,
+            dataFiles = snapshot.dataFiles.associate { it.name to it.content.toByteArray(Charsets.UTF_8) },
+            limits = snapshot.options.toLimits(),
+            navigation = PlotNavigation(
+                viewport = target,
+                is3D = metadata.is3D,
+                viewMap = metadata.viewMap,
+            ),
+        )
+        _state.update { it.copy(running = true) }
+        viewModelScope.launch {
+            val result = try {
+                engine.run(request)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (throwable: Throwable) {
+                PlotResult.Failure(
+                    EngineError(
+                        kind = EngineErrorKind.INTERNAL,
+                        summary = "The gnuplot engine failed unexpectedly.",
+                        detail = throwable.message ?: throwable.javaClass.simpleName,
+                    ),
+                )
+            }
+            val updatedSuccess = result as? PlotResult.Success
+            val newMetadata = updatedSuccess?.metadata
+            val failureMessage = when {
+                updatedSuccess != null && newMetadata != null -> null
+                result is PlotResult.Failure -> result.error.summary
+                else -> "The updated graph did not include axis metadata."
+            }
+            _state.update { state ->
+                val latest = state.lastRun
+                state.copy(
+                    running = false,
+                    lastRun = if (newMetadata != null && latest != null) {
+                        latest.copy(result = result)
+                    } else {
+                        latest
+                    },
+                    graphRevision = state.graphRevision + 1,
+                )
+            }
+            if (failureMessage != null) {
+                emit("Could not update the graph: $failureMessage")
+            }
+        }
+        return true
     }
 
     fun restoreHistory(entry: RunHistoryEntry) {
@@ -552,5 +665,6 @@ class PlaygroundViewModel(application: Application) : AndroidViewModel(applicati
         const val DEFAULT_EXAMPLE_ID = "damped-oscillation"
         const val MAX_HISTORY = 20
         const val DRAFT_DEBOUNCE_MS = 250L
+        const val ZOOM_STEP = 1.25
     }
 }

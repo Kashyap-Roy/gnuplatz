@@ -1,16 +1,13 @@
 package com.gnuplatz.ui.playground
 
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -44,76 +41,36 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.gnuplatz.data.RunOptions
 import com.gnuplatz.engine.PlotResult
-import com.gnuplatz.svg.SvgRasterizer
 import com.gnuplatz.ui.components.ConfirmDialog
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 @Composable
 fun PlaygroundRoute(
     viewModel: PlaygroundViewModel,
     onOpenExamples: () -> Unit,
+    onShowGraph: () -> Unit,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
-    var pendingPng by remember { mutableStateOf<ByteArray?>(null) }
-    val lifecycleOwner = LocalLifecycleOwner.current
-
-    DisposableEffect(lifecycleOwner, viewModel) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) viewModel.flushDraft()
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
 
     LaunchedEffect(viewModel) {
         viewModel.messages.collect { message ->
             snackbarHostState.currentSnackbarData?.dismiss()
             snackbarHostState.showSnackbar(message)
-        }
-    }
-
-    val saveLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("image/png"),
-    ) { uri ->
-        val bytes = pendingPng
-        pendingPng = null
-        if (uri != null && bytes != null) {
-            scope.launch {
-                val saved = withContext(Dispatchers.IO) {
-                    runCatching {
-                        context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
-                            ?: error("Could not open the selected file")
-                    }.isSuccess
-                }
-                snackbarHostState.currentSnackbarData?.dismiss()
-                snackbarHostState.showSnackbar(if (saved) "PNG graph exported." else "Could not save the PNG file.")
-            }
         }
     }
 
@@ -123,7 +80,9 @@ fun PlaygroundRoute(
         onScriptChange = viewModel::onScriptChange,
         onUndo = viewModel::undo,
         onRedo = viewModel::redo,
-        onRun = viewModel::run,
+        onRun = {
+            if (viewModel.run()) onShowGraph()
+        },
         onSave = viewModel::saveExisting,
         onSaveAs = viewModel::saveAs,
         onNewScript = viewModel::newScript,
@@ -133,24 +92,6 @@ fun PlaygroundRoute(
         onDeleteDataFile = viewModel::removeDataFile,
         onRestoreHistory = viewModel::restoreHistory,
         onOpenExamples = onOpenExamples,
-        onExportPng = {
-            val snapshot = state.lastRun
-            val success = snapshot?.result as? PlotResult.Success
-            if (success != null) {
-                scope.launch {
-                    val rendered = withContext(Dispatchers.Default) {
-                        runCatching { SvgRasterizer.renderPng(success.svg, targetWidthPx = 1600) }
-                    }
-                    rendered.onSuccess { bytes ->
-                        pendingPng = bytes
-                        saveLauncher.launch("gnuplatz-graph.png")
-                    }.onFailure { error ->
-                        snackbarHostState.currentSnackbarData?.dismiss()
-                        snackbarHostState.showSnackbar("PNG export failed: ${error.message ?: "unknown error"}")
-                    }
-                }
-            }
-        },
     )
 }
 
@@ -172,7 +113,6 @@ fun PlaygroundScreen(
     onDeleteDataFile: (String) -> Unit,
     onRestoreHistory: (RunHistoryEntry) -> Unit,
     onOpenExamples: () -> Unit,
-    onExportPng: () -> Unit,
 ) {
     var overflowOpen by remember { mutableStateOf(false) }
     var showSaveDialog by remember { mutableStateOf(false) }
@@ -281,63 +221,24 @@ fun PlaygroundScreen(
             )
         },
     ) { innerPadding ->
-        BoxWithConstraints(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
                 .padding(start = 14.dp, end = 14.dp, bottom = 12.dp),
         ) {
-            if (maxWidth >= 840.dp) {
-                Row(
-                    modifier = Modifier.fillMaxSize(),
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
-                    EditorPane(
-                        modifier = Modifier.weight(0.95f).fillMaxHeight(),
-                        state = state,
-                        errorLine = errorLine,
-                        onScriptChange = onScriptChange,
-                        onUndo = onUndo,
-                        onRedo = onRedo,
-                        onRun = onRun,
-                        onOpenExamples = onOpenExamples,
-                        onOpenDataFiles = { showDataFiles = true },
-                        onOpenOptions = { showOptions = true },
-                    )
-                    GraphPreviewPane(
-                        modifier = Modifier.weight(1.25f).fillMaxHeight(),
-                        result = state.lastRun?.result,
-                        running = state.running,
-                        stale = state.previewIsStale,
-                        onExportPng = onExportPng,
-                    )
-                }
-            } else {
-                Column(
-                    modifier = Modifier.fillMaxSize(),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    EditorPane(
-                        modifier = Modifier.fillMaxWidth().weight(0.9f),
-                        state = state,
-                        errorLine = errorLine,
-                        onScriptChange = onScriptChange,
-                        onUndo = onUndo,
-                        onRedo = onRedo,
-                        onRun = onRun,
-                        onOpenExamples = onOpenExamples,
-                        onOpenDataFiles = { showDataFiles = true },
-                        onOpenOptions = { showOptions = true },
-                    )
-                    GraphPreviewPane(
-                        modifier = Modifier.fillMaxWidth().weight(1.1f),
-                        result = state.lastRun?.result,
-                        running = state.running,
-                        stale = state.previewIsStale,
-                        onExportPng = onExportPng,
-                    )
-                }
-            }
+            EditorPane(
+                modifier = Modifier.fillMaxSize(),
+                state = state,
+                errorLine = errorLine,
+                onScriptChange = onScriptChange,
+                onUndo = onUndo,
+                onRedo = onRedo,
+                onRun = onRun,
+                onOpenExamples = onOpenExamples,
+                onOpenDataFiles = { showDataFiles = true },
+                onOpenOptions = { showOptions = true },
+            )
         }
     }
 

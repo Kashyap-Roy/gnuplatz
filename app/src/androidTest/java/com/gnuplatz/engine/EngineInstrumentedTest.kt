@@ -4,7 +4,9 @@ import android.content.Context
 import android.graphics.BitmapFactory
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.gnuplatz.content.BuiltInExamples
 import com.gnuplatz.svg.SvgRasterizer
+import com.gnuplatz.ui.playground.GraphNavigator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
@@ -12,6 +14,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -59,6 +62,27 @@ class EngineInstrumentedTest {
     private fun PlotResult.failure(): EngineError = when (this) {
         is PlotResult.Failure -> error
         is PlotResult.Success -> throw AssertionError("Expected failure, but gnuplot produced ${svg.length} chars of SVG")
+    }
+
+    private fun exampleFiles(id: String): Map<String, ByteArray> {
+        val example = BuiltInExamples.find(id) ?: throw AssertionError("Missing built-in example $id")
+        return example.dataFiles.associate { it.name to it.content.toByteArray(Charsets.UTF_8) }
+    }
+
+    private fun runNavigated(
+        script: String,
+        viewport: PlotViewport,
+        is3D: Boolean,
+        viewMap: Boolean = false,
+        dataFiles: Map<String, ByteArray> = emptyMap(),
+    ): PlotResult = runBlocking {
+        engine.run(
+            GnuplotRequest(
+                script = script,
+                dataFiles = dataFiles,
+                navigation = PlotNavigation(viewport, is3D = is3D, viewMap = viewMap),
+            ),
+        )
     }
 
     @Test
@@ -330,5 +354,290 @@ class EngineInstrumentedTest {
                 ?: throw AssertionError("concurrent run failed: ${(result as PlotResult.Failure).error}")
             assertTrue(svg.contains("<svg"))
         }
+    }
+
+    @Test
+    fun metadataIsCapturedAndStrippedFromWarningsAndFailures() {
+        val success = runScript("set xrange [-2:2]\nplot sin(x)").success()
+        val meta = success.metadata ?: throw AssertionError("GPVAL metadata was not captured")
+        assertFalse(meta.is3D)
+        assertFalse(meta.viewMap)
+        assertEquals(-2.0, meta.viewport.xMin, 1e-6)
+        assertEquals(2.0, meta.viewport.xMax, 1e-6)
+        assertTrue(meta.viewport.yMax > meta.viewport.yMin)
+        assertNull(meta.viewport.zMin)
+        assertNull(meta.viewport.zMax)
+        assertNull(meta.viewport.xLogBase)
+        assertNull(meta.viewport.yLogBase)
+        assertEquals(800f, meta.documentWidth, 1f)
+        assertEquals(600f, meta.documentHeight, 1f)
+        assertTrue("plot box left: ${meta.plotLeft}", meta.plotLeft >= 0f)
+        assertTrue("plot box right: ${meta.plotRight}", meta.plotRight <= 800f && meta.plotRight > meta.plotLeft)
+        assertTrue("plot box top: ${meta.plotTop}", meta.plotTop >= 0f)
+        assertTrue("plot box bottom: ${meta.plotBottom}", meta.plotBottom <= 600f && meta.plotBottom > meta.plotTop)
+        assertTrue(
+            "metadata leaked into warnings: ${success.warnings}",
+            success.warnings.none {
+                it.contains(EngineMetadata.BLOCK_BEGIN) || it.contains(EngineMetadata.BLOCK_END) ||
+                    it.contains(EngineMetadata.VIEW_PREFIX) || it.contains("logscaling")
+            },
+        )
+
+        val failure = runScript("plot 'missing.dat'").failure()
+        assertFalse(failure.detail.contains(EngineMetadata.BLOCK_BEGIN))
+        assertFalse(failure.detail.contains(EngineMetadata.BLOCK_END))
+        assertFalse(failure.detail.contains(EngineMetadata.VIEW_PREFIX))
+        assertFalse(failure.detail.contains("logscaling"))
+    }
+
+    @Test
+    fun navigationReRangesExplicit2dPlot() {
+        val script = "set xrange [-2:2]\nset yrange [-2:2]\nplot sin(x) with lines"
+        val initial = runScript(script).success()
+        val meta = initial.metadata!!
+        assertEquals(-2.0, meta.viewport.xMin, 1e-6)
+        assertEquals(2.0, meta.viewport.xMax, 1e-6)
+        val target = GraphNavigator.zoom(meta, 0.4)!!
+        assertEquals(-5.0, target.xMin, 1e-9)
+        assertEquals(5.0, target.xMax, 1e-9)
+        assertEquals(-5.0, target.yMin, 1e-9)
+        assertEquals(5.0, target.yMax, 1e-9)
+
+        val navigated = runNavigated(script, target, is3D = false).success()
+        val newMeta = navigated.metadata ?: throw AssertionError("navigation lost metadata")
+        assertEquals(target.xMin, newMeta.viewport.xMin, 1e-6)
+        assertEquals(target.xMax, newMeta.viewport.xMax, 1e-6)
+        assertEquals(target.yMin, newMeta.viewport.yMin, 1e-6)
+        assertEquals(target.yMax, newMeta.viewport.yMax, 1e-6)
+        assertTrue("zooming out must re-render the graph", navigated.svg != initial.svg)
+    }
+
+    @Test
+    fun navigationOverridesInlinePlotRanges() {
+        val script = "absolute(x) = x < 0 ? -x : x\nplot [-3:3] [-2:2] absolute(x) with lines"
+        val initial = runScript(script).success()
+        val meta = initial.metadata!!
+        assertEquals(-3.0, meta.viewport.xMin, 1e-6)
+        assertEquals(3.0, meta.viewport.xMax, 1e-6)
+        assertEquals(-2.0, meta.viewport.yMin, 1e-6)
+        assertEquals(2.0, meta.viewport.yMax, 1e-6)
+
+        val target = GraphNavigator.zoom(meta, 0.5)!!
+        assertEquals(-6.0, target.xMin, 1e-9)
+        assertEquals(6.0, target.xMax, 1e-9)
+        assertEquals(-4.0, target.yMin, 1e-9)
+        assertEquals(4.0, target.yMax, 1e-9)
+        val navigated = runNavigated(script, target, is3D = false).success()
+        val newMeta = navigated.metadata!!
+        assertEquals(-6.0, newMeta.viewport.xMin, 1e-6)
+        assertEquals(6.0, newMeta.viewport.xMax, 1e-6)
+        assertEquals(-4.0, newMeta.viewport.yMin, 1e-6)
+        assertEquals(4.0, newMeta.viewport.yMax, 1e-6)
+        assertTrue(navigated.svg != initial.svg)
+    }
+
+    @Test
+    fun navigationScalesLogAxesInLogSpace() {
+        val script = "set logscale y 2\nset xrange [1:5]\nset yrange [1:16]\nplot 2**x"
+        val initial = runScript(script).success()
+        val meta = initial.metadata!!
+        assertNull("x axis is linear", meta.viewport.xLogBase)
+        assertEquals(2.0, meta.viewport.yLogBase!!, 1e-9)
+
+        val target = GraphNavigator.zoom(meta, 0.5)!!
+        assertEquals(0.25, target.yMin, 1e-9)
+        assertEquals(64.0, target.yMax, 1e-9)
+        val navigated = runNavigated(script, target, is3D = false).success()
+        val newMeta = navigated.metadata!!
+        assertEquals(2.0, newMeta.viewport.yLogBase!!, 1e-9)
+        assertEquals(0.25, newMeta.viewport.yMin, 1e-6)
+        assertEquals(64.0, newMeta.viewport.yMax, 1e-6)
+        assertEquals(target.xMin, newMeta.viewport.xMin, 1e-6)
+        assertEquals(target.xMax, newMeta.viewport.xMax, 1e-6)
+        assertTrue(navigated.svg != initial.svg)
+    }
+
+    @Test
+    fun navigationKeepsEpochRangesForTimeSeries() {
+        val example = BuiltInExamples.find("data-time-series")!!
+        val files = exampleFiles("data-time-series")
+        val initial = runScript(example.script, dataFiles = files).success()
+        val meta = initial.metadata ?: throw AssertionError("time series metadata missing")
+        assertTrue("time x range should be epoch seconds: ${meta.viewport.xMin}",
+            meta.viewport.xMin > 1_700_000_000.0)
+
+        val target = GraphNavigator.zoom(meta, 0.5)!!
+        val navigated = runNavigated(example.script, target, is3D = false, dataFiles = files).success()
+        val newMeta = navigated.metadata!!
+        assertEquals(target.xMin, newMeta.viewport.xMin, 1e-3)
+        assertEquals(target.xMax, newMeta.viewport.xMax, 1e-3)
+        assertEquals(target.yMin, newMeta.viewport.yMin, 1e-6)
+        assertEquals(target.yMax, newMeta.viewport.yMax, 1e-6)
+        assertTrue(navigated.svg != initial.svg)
+    }
+
+    @Test
+    fun navigationRotatesAndZooms3dSurface() {
+        val example = BuiltInExamples.find("surface-saddle")!!
+        val files = exampleFiles("surface-saddle")
+        val initial = runScript(example.script, dataFiles = files).success()
+        val meta = initial.metadata ?: throw AssertionError("3D metadata missing")
+        assertTrue(meta.is3D)
+        assertFalse(meta.viewMap)
+        assertEquals(60.0, meta.viewport.rotX, 1e-4)
+        assertEquals(30.0, meta.viewport.rotZ, 1e-4)
+        assertEquals(-4.0, meta.viewport.zMin!!, 1e-4)
+        assertEquals(4.0, meta.viewport.zMax!!, 1e-4)
+
+        val rotatedTarget = GraphNavigator.rotate(meta, dxPixels = 100.0, dyPixels = 50.0)!!
+        assertEquals(75.0, rotatedTarget.rotX, 1e-9)
+        assertEquals(0.0, rotatedTarget.rotZ, 1e-9)
+        val rotated = runNavigated(
+            example.script,
+            rotatedTarget,
+            is3D = true,
+            viewMap = false,
+            dataFiles = files,
+        ).success()
+        val rotatedMeta = rotated.metadata!!
+        assertTrue(rotatedMeta.is3D)
+        assertFalse(rotatedMeta.viewMap)
+        assertEquals(75.0, rotatedMeta.viewport.rotX, 1e-3)
+        assertEquals(0.0, rotatedMeta.viewport.rotZ, 1e-3)
+        assertEquals(meta.viewport.xMin, rotatedMeta.viewport.xMin, 1e-4)
+        assertTrue(rotated.svg != initial.svg)
+
+        val zoomTarget = GraphNavigator.zoom(rotatedMeta, 2.0)!!
+        assertEquals(-1.0, zoomTarget.xMin, 1e-9)
+        assertEquals(1.0, zoomTarget.xMax, 1e-9)
+        assertEquals(-2.0, zoomTarget.zMin!!, 1e-9)
+        assertEquals(2.0, zoomTarget.zMax!!, 1e-9)
+        val zoomed = runNavigated(
+            example.script,
+            zoomTarget,
+            is3D = true,
+            viewMap = false,
+            dataFiles = files,
+        ).success()
+        val zoomedMeta = zoomed.metadata!!
+        assertEquals(-1.0, zoomedMeta.viewport.xMin, 1e-4)
+        assertEquals(1.0, zoomedMeta.viewport.xMax, 1e-4)
+        assertEquals(-2.0, zoomedMeta.viewport.zMin!!, 1e-4)
+        assertEquals(2.0, zoomedMeta.viewport.zMax!!, 1e-4)
+        assertEquals(75.0, zoomedMeta.viewport.rotX, 1e-3)
+        assertTrue(zoomed.svg != rotated.svg)
+    }
+
+    @Test
+    fun navigationPansContourMapIn2d() {
+        val example = BuiltInExamples.find("contour-map")!!
+        val files = exampleFiles("contour-map")
+        val initial = runScript(example.script, dataFiles = files).success()
+        val meta = initial.metadata ?: throw AssertionError("map metadata missing")
+        assertTrue(meta.is3D)
+        assertTrue(meta.viewMap)
+        assertNull("map contours pan in 2D instead of rotating", GraphNavigator.rotate(meta, 50.0, 20.0))
+
+        val target = GraphNavigator.transform(
+            metadata = meta,
+            scale = 1.0,
+            offsetX = -60.0,
+            offsetY = 0.0,
+            viewportWidth = 800,
+            viewportHeight = 600,
+        )!!
+        assertTrue("dragging left should reveal larger x values", target.xMin > meta.viewport.xMin)
+        val navigated = runNavigated(
+            example.script,
+            target,
+            is3D = true,
+            viewMap = true,
+            dataFiles = files,
+        ).success()
+        val newMeta = navigated.metadata!!
+        assertTrue(newMeta.is3D)
+        assertTrue(newMeta.viewMap)
+        assertEquals(target.xMin, newMeta.viewport.xMin, 1e-3)
+        assertEquals(target.xMax, newMeta.viewport.xMax, 1e-3)
+        assertEquals(target.yMin, newMeta.viewport.yMin, 1e-3)
+        assertEquals(target.yMax, newMeta.viewport.yMax, 1e-3)
+        assertTrue(navigated.svg != initial.svg)
+    }
+
+    @Test
+    fun navigationWorksForPolarAndParametricExamples() {
+        val polar = BuiltInExamples.find("polar-rose")!!
+        val polarFiles = exampleFiles("polar-rose")
+        val polarInitial = runScript(polar.script, dataFiles = polarFiles).success()
+        val polarMeta = polarInitial.metadata ?: throw AssertionError("polar metadata missing")
+        assertFalse(polarMeta.is3D)
+        val polarTarget = GraphNavigator.zoom(polarMeta, 0.5)!!
+        val polarNavigated = runNavigated(
+            polar.script,
+            polarTarget,
+            is3D = false,
+            dataFiles = polarFiles,
+        ).success()
+        val polarNew = polarNavigated.metadata!!
+        assertEquals(polarTarget.xMin, polarNew.viewport.xMin, 1e-4)
+        assertEquals(polarTarget.xMax, polarNew.viewport.xMax, 1e-4)
+        assertEquals(polarTarget.yMin, polarNew.viewport.yMin, 1e-4)
+        assertEquals(polarTarget.yMax, polarNew.viewport.yMax, 1e-4)
+        assertTrue(polarNavigated.svg != polarInitial.svg)
+
+        val param = BuiltInExamples.find("lissajous")!!
+        val paramInitial = runScript(param.script).success()
+        val paramMeta = paramInitial.metadata ?: throw AssertionError("parametric metadata missing")
+        assertEquals(-1.2, paramMeta.viewport.xMin, 1e-4)
+        assertEquals(1.2, paramMeta.viewport.xMax, 1e-4)
+        val paramTarget = GraphNavigator.zoom(paramMeta, 0.5)!!
+        assertEquals(-2.4, paramTarget.xMin, 1e-9)
+        assertEquals(2.4, paramTarget.xMax, 1e-9)
+        val paramNavigated = runNavigated(param.script, paramTarget, is3D = false).success()
+        val paramNew = paramNavigated.metadata!!
+        assertEquals(-2.4, paramNew.viewport.xMin, 1e-4)
+        assertEquals(2.4, paramNew.viewport.xMax, 1e-4)
+        assertTrue(paramNavigated.svg != paramInitial.svg)
+    }
+
+    @Test
+    fun navigationRejectsMultiplotMultiplePlotAndPlotlessScripts() {
+        val viewport = PlotViewport(-1.0, 1.0, -1.0, 1.0)
+        val multiplot = BuiltInExamples.find("multiplot-dashboard")!!
+        val multiError = runNavigated(multiplot.script, viewport, is3D = false).failure()
+        assertEquals(EngineErrorKind.INVALID_INPUT, multiError.kind)
+        assertTrue(multiError.summary, multiError.summary.contains("Zoom and pan are unavailable"))
+
+        val twoPlots = runNavigated("plot sin(x)\nplot cos(x)", viewport, is3D = false).failure()
+        assertEquals(EngineErrorKind.INVALID_INPUT, twoPlots.kind)
+
+        val noPlot = runNavigated("set grid", viewport, is3D = false).failure()
+        assertEquals(EngineErrorKind.INVALID_INPUT, noPlot.kind)
+    }
+
+    @Test
+    fun navigationRewriteRespectsScriptSizeLimit() {
+        val limits = EngineLimits(maxScriptBytes = 1_024)
+        val base = "plot sin(x)\n"
+        val padLen = 1_024 - base.length - 2
+        val script = "#" + "x".repeat(padLen) + "\n" + base
+        assertEquals(1_024, script.toByteArray(Charsets.UTF_8).size)
+
+        val viewport = PlotViewport(-12_345.678, 98_765.432, -1.0, 1.0)
+        val error = runBlocking {
+            engine.run(
+                GnuplotRequest(
+                    script = script,
+                    limits = limits,
+                    navigation = PlotNavigation(viewport, is3D = false, viewMap = false),
+                ),
+            )
+        }.failure()
+        assertEquals(EngineErrorKind.INVALID_INPUT, error.kind)
+        assertTrue(error.summary, error.summary.contains("larger than"))
+
+        // Without navigation the same script is within the limit and runs.
+        val plain = runBlocking { engine.run(GnuplotRequest(script, limits = limits)) }.success()
+        assertTrue(plain.svg.contains("<svg"))
     }
 }

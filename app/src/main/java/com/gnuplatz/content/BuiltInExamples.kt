@@ -41,7 +41,7 @@ object BuiltInExamples {
                 "title, labels, grid, legend and line styles.",
             script = """
                 # Real gnuplot 6.0.5 running on this device.
-                # Pinch to zoom and drag to pan the preview.
+                # Open the Graph tab: pinch or +/- to zoom, drag to pan.
                 set title "Damped oscillation"
                 set xlabel "x"
                 set ylabel "y"

@@ -13,20 +13,24 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ShowChart
 import androidx.compose.material.icons.rounded.CenterFocusStrong
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.automirrored.rounded.ShowChart
+import androidx.compose.material.icons.rounded.ZoomIn
+import androidx.compose.material.icons.rounded.ZoomOut
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -50,13 +54,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.gnuplatz.engine.EngineError
 import com.gnuplatz.engine.PlotResult
-import com.gnuplatz.ui.components.SvgZoomState
 import com.gnuplatz.ui.components.ZoomableSvg
 import java.util.Locale
 
 /**
- * Vector preview card: pinch/drag zoom, reset, PNG export, warning details and
- * typed engine errors. Shared by the playground and UI tests.
+ * Live graph card: gestures/buttons request a re-rendered gnuplot window so
+ * zooming out reveals more of the graph instead of shrinking a static image.
+ * PNG export, warning details and typed engine errors live here too.
  */
 @Composable
 fun GraphPreviewPane(
@@ -65,10 +69,19 @@ fun GraphPreviewPane(
     onExportPng: () -> Unit,
     modifier: Modifier = Modifier,
     stale: Boolean = false,
+    navigable: Boolean = false,
+    atInitialView: Boolean = true,
+    resetKey: Any? = result,
+    onZoomIn: () -> Unit = {},
+    onZoomOut: () -> Unit = {},
+    onResetView: () -> Unit = {},
+    onTransform: (scale: Double, offsetX: Double, offsetY: Double, viewportWidth: Int, viewportHeight: Int) -> Boolean =
+        { _, _, _, _, _ -> false },
 ) {
     val success = result as? PlotResult.Success
-    val svg = success?.svg
-    val zoomState = remember(svg) { SvgZoomState() }
+    val metadata = success?.metadata
+    val isRotating3D = metadata != null && metadata.is3D && !metadata.viewMap
+    val canInteract = success != null && navigable && !running
     var showWarnings by remember(result) { mutableStateOf(false) }
 
     Surface(
@@ -103,24 +116,11 @@ fun GraphPreviewPane(
                 }
                 Spacer(Modifier.weight(1f))
                 if (success != null) {
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = MaterialTheme.colorScheme.secondaryContainer,
+                    TextButton(
+                        onClick = onExportPng,
+                        enabled = !running,
+                        modifier = Modifier.testTag("export-png-button"),
                     ) {
-                        Text(
-                            text = String.format(Locale.US, "%.1f×", zoomState.scale),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
-                        )
-                    }
-                    IconButton(
-                        onClick = zoomState::reset,
-                        enabled = !zoomState.isAtDefault,
-                    ) {
-                        Icon(Icons.Rounded.CenterFocusStrong, contentDescription = "Reset zoom")
-                    }
-                    TextButton(onClick = onExportPng, enabled = !running) {
                         Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("PNG")
@@ -143,7 +143,17 @@ fun GraphPreviewPane(
                     success != null -> ZoomableSvg(
                         svg = success.svg,
                         modifier = Modifier.fillMaxSize(),
-                        zoomState = zoomState,
+                        interactive = canInteract,
+                        resetKey = resetKey,
+                        onGestureEnd = { scale, offsetX, offsetY, width, height ->
+                            canInteract && onTransform(
+                                scale.toDouble(),
+                                offsetX.toDouble(),
+                                offsetY.toDouble(),
+                                width,
+                                height,
+                            )
+                        },
                     )
                     result is PlotResult.Failure -> ErrorPanel(result.error, Modifier.fillMaxSize())
                     running -> EmptyPreview(Modifier.fillMaxSize(), running = true)
@@ -153,29 +163,81 @@ fun GraphPreviewPane(
 
             when {
                 success != null -> {
-                    val footer = buildString {
-                        if (stale) append("Earlier run · ")
-                        append("Pinch to zoom · drag to pan · ${success.elapsedMs} ms")
-                        if (success.warnings.isNotEmpty()) append(" · ${success.warnings.size} warning(s)")
-                    }
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        IconButton(
+                            onClick = onZoomOut,
+                            enabled = canInteract,
+                            modifier = Modifier.size(36.dp).testTag("zoom-out-button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ZoomOut,
+                                contentDescription = "Zoom out",
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        IconButton(
+                            onClick = onZoomIn,
+                            enabled = canInteract,
+                            modifier = Modifier.size(36.dp).testTag("zoom-in-button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ZoomIn,
+                                contentDescription = "Zoom in",
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        IconButton(
+                            onClick = onResetView,
+                            enabled = canInteract && !atInitialView,
+                            modifier = Modifier.size(36.dp).testTag("zoom-reset-button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CenterFocusStrong,
+                                contentDescription = "Reset view",
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        val rangeLabel = metadata?.let { GraphNavigator.rangeLabel(it) } ?: "Graph ready"
                         Text(
-                            text = footer,
+                            text = rangeLabel,
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.widthIn(min = 48.dp).weight(1f).testTag("graph-range"),
                         )
                         if (success.warnings.isNotEmpty()) {
                             TextButton(onClick = { showWarnings = true }) {
-                                Text("Warnings", style = MaterialTheme.typography.labelSmall)
+                                Text("Warnings (${success.warnings.size})", style = MaterialTheme.typography.labelSmall)
                             }
                         }
                     }
+                    if (running) {
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth().height(2.dp).testTag("graph-updating"),
+                        )
+                    }
+                    val hint = when {
+                        !navigable -> "Zoom and pan need a single plot script."
+                        isRotating3D -> "Drag to rotate, pinch or +/- to zoom"
+                        else -> "Pinch or +/- to zoom, drag to pan"
+                    }
+                    val footer = buildString {
+                        if (stale) append("Earlier run | ")
+                        if (running) append("Updating graph\u2026 | ")
+                        append(hint)
+                        append(" | ${success.elapsedMs} ms")
+                    }
+                    Text(
+                        text = footer,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                     if (success.warnings.isNotEmpty()) {
                         Text(
                             text = success.warnings.first(),
@@ -193,7 +255,7 @@ fun GraphPreviewPane(
                     modifier = Modifier.padding(top = 8.dp),
                 )
                 else -> Text(
-                    text = "PNG export is rendered from the same SVG at 1600 px wide.",
+                    text = "Run your script to render a live gnuplot graph here. Zooming out shows more of the plot.",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(top = 8.dp),
@@ -238,7 +300,7 @@ private fun EmptyPreview(modifier: Modifier = Modifier, running: Boolean) {
         )
         Spacer(Modifier.height(10.dp))
         Text(
-            text = if (running) "Running gnuplot…" else "No graph yet",
+            text = if (running) "Running gnuplot\u2026" else "No graph yet",
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.SemiBold,
             color = Color(0xFF181D1A),
@@ -248,7 +310,7 @@ private fun EmptyPreview(modifier: Modifier = Modifier, running: Boolean) {
             text = if (running) {
                 "The sandboxed engine is rendering your script."
             } else {
-                "Edit the script and tap Run to execute it with the real gnuplot engine on this device — no network needed."
+                "Edit the script in the Playground tab, tap Run, and the live graph opens here."
             },
             style = MaterialTheme.typography.bodySmall,
             color = Color(0xFF404942),

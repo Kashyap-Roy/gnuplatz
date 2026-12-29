@@ -33,6 +33,32 @@ class AndroidGnuplotEngine(context: Context) : GnuplotEngine {
 
     override suspend fun run(request: GnuplotRequest): PlotResult = withContext(Dispatchers.IO) {
         validateRequest(request)?.let { return@withContext PlotResult.Failure(it) }
+        val navigation = request.navigation
+        val sourceScript = if (navigation != null) {
+            PlotScriptRewriter.withNavigation(request.script, navigation)
+                ?: return@withContext PlotResult.Failure(
+                    EngineError(
+                        kind = EngineErrorKind.INVALID_INPUT,
+                        summary = "Zoom and pan are unavailable for this script.",
+                        detail = "Interactive re-ranging needs a single plot or splot command without multiplot or replot.",
+                    ),
+                )
+        } else {
+            request.script
+        }
+        // The user script was already checked; the navigation copy adds range
+        // overrides, so it must stay within the same limit before launch.
+        if (navigation != null &&
+            sourceScript.toByteArray(Charsets.UTF_8).size > request.limits.maxScriptBytes
+        ) {
+            return@withContext PlotResult.Failure(
+                EngineError(
+                    kind = EngineErrorKind.INVALID_INPUT,
+                    summary = "The script is larger than ${request.limits.maxScriptBytes / 1024} KiB.",
+                    detail = "Adding the zoom/pan ranges would exceed the script size limit.",
+                ),
+            )
+        }
         val executable = resolveExecutable()
             ?: return@withContext PlotResult.Failure(
                 EngineError(
@@ -64,7 +90,7 @@ class AndroidGnuplotEngine(context: Context) : GnuplotEngine {
         }
 
         try {
-            runInDirectory(executable, runDir, request, runsRoot)
+            runInDirectory(executable, runDir, request, sourceScript, runsRoot)
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (t: Throwable) {
@@ -157,6 +183,7 @@ class AndroidGnuplotEngine(context: Context) : GnuplotEngine {
         executable: File,
         runDir: File,
         request: GnuplotRequest,
+        sourceScript: String,
         runsRoot: File,
     ): PlotResult {
         val limits = request.limits
@@ -164,7 +191,7 @@ class AndroidGnuplotEngine(context: Context) : GnuplotEngine {
         val canonicalRunsRoot = runsRoot.canonicalFile
         require(canonicalRun.parentFile == canonicalRunsRoot) { "run directory escaped its root" }
 
-        val bundle = buildScript(request.script, limits)
+        val bundle = buildScript(sourceScript, limits)
         File(canonicalRun, SCRIPT_NAME).writeText(bundle.source, Charsets.UTF_8)
         for ((name, bytes) in request.dataFiles) {
             File(canonicalRun, name).writeBytes(bytes)
@@ -243,6 +270,7 @@ class AndroidGnuplotEngine(context: Context) : GnuplotEngine {
         reader.join(2_000L)
 
         val logText = synchronized(log) { log.toString(Charsets.UTF_8.name()) }
+        val cleanLog = EngineMetadata.strip(logText)
         val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L
         val exitCode = when {
             process.isAlive -> -1
@@ -250,43 +278,49 @@ class AndroidGnuplotEngine(context: Context) : GnuplotEngine {
         }
 
         if (timedOut) {
-            return PlotResult.Failure(EngineErrorMapper.timeout(limits.timeoutMs, logText))
+            return PlotResult.Failure(EngineErrorMapper.timeout(limits.timeoutMs, cleanLog))
         }
         if (logLimitHit.get()) {
-            return PlotResult.Failure(EngineErrorMapper.logLimit(limits.maxLogBytes, logText))
+            return PlotResult.Failure(EngineErrorMapper.logLimit(limits.maxLogBytes, cleanLog))
         }
 
         val outputSize = if (outFile.isFile) outFile.length() else -1L
         if (outputSize >= limits.maxOutputBytes.toLong()) {
-            return PlotResult.Failure(EngineErrorMapper.outputTooLarge(limits.maxOutputBytes, logText))
+            return PlotResult.Failure(EngineErrorMapper.outputTooLarge(limits.maxOutputBytes, cleanLog))
         }
         if (exitCode != 0) {
-            val error = EngineErrorMapper.mapProcessFailure(logText, exitCode, bundle.preambleLines)
+            val error = EngineErrorMapper.mapProcessFailure(cleanLog, exitCode, bundle.preambleLines)
             return PlotResult.Failure(error)
         }
         // Fail closed: gnuplot can exit 0 after a refused shell escape, pipe
         // request or blocked file operation. Any sandbox notice in the log
         // makes the whole run a sandbox failure, even if a graph was written.
-        EngineErrorMapper.sandboxSummary(logText)?.let { summary ->
+        EngineErrorMapper.sandboxSummary(cleanLog)?.let { summary ->
             return PlotResult.Failure(
                 EngineError(
                     kind = EngineErrorKind.SANDBOX,
                     summary = summary,
-                    detail = EngineErrorMapper.clean(logText),
+                    detail = EngineErrorMapper.clean(cleanLog),
                     exitCode = exitCode,
                 ),
             )
         }
         if (!outFile.isFile || outFile.length() == 0L) {
-            return PlotResult.Failure(EngineErrorMapper.noOutput(exitCode, logText))
+            return PlotResult.Failure(EngineErrorMapper.noOutput(exitCode, cleanLog))
         }
 
         val svg = outFile.readBytes().toString(Charsets.UTF_8)
         if (!svg.contains("<svg") || !svg.contains("</svg>")) {
-            return PlotResult.Failure(EngineErrorMapper.invalidSvg(exitCode, logText))
+            return PlotResult.Failure(EngineErrorMapper.invalidSvg(exitCode, cleanLog))
         }
-        val warnings = EngineErrorMapper.extractWarnings(logText)
-        return PlotResult.Success(svg = svg, elapsedMs = elapsedMs, warnings = warnings)
+        val warnings = EngineErrorMapper.extractWarnings(cleanLog)
+        val metadata = EngineMetadata.parse(logText)
+        return PlotResult.Success(
+            svg = svg,
+            elapsedMs = elapsedMs,
+            warnings = warnings,
+            metadata = metadata,
+        )
     }
 
     private fun buildScript(userScript: String, limits: EngineLimits): ScriptBundle {
@@ -296,11 +330,43 @@ class AndroidGnuplotEngine(context: Context) : GnuplotEngine {
             "set terminal svg size ${limits.graphWidth},${limits.graphHeight} enhanced font 'sans,11' rounded",
             "set output 'out.svg'",
         )
+        val viewFormat = List(22) { "%.17g" }.joinToString("|")
+        val viewArgs = listOf(
+            "GPVAL_PLOT",
+            "GPVAL_SPLOT",
+            "GPVAL_VIEW_MAP",
+            "GPVAL_X_MIN",
+            "GPVAL_X_MAX",
+            "GPVAL_Y_MIN",
+            "GPVAL_Y_MAX",
+            "GPVAL_Z_MIN",
+            "GPVAL_Z_MAX",
+            "GPVAL_TERM_XMIN",
+            "GPVAL_TERM_XMAX",
+            "GPVAL_TERM_YMIN",
+            "GPVAL_TERM_YMAX",
+            "GPVAL_TERM_XSIZE * 1.0 / GPVAL_TERM_SCALE",
+            "GPVAL_TERM_YSIZE * 1.0 / GPVAL_TERM_SCALE",
+            "GPVAL_VIEW_ROT_X",
+            "GPVAL_VIEW_ROT_Z",
+            "GPVAL_VIEW_SCALE",
+            "GPVAL_VIEW_ZSCALE",
+            "GPVAL_X_LOG",
+            "GPVAL_Y_LOG",
+            "GPVAL_Z_LOG",
+        ).joinToString(", ")
         val builder = StringBuilder()
         preamble.forEach { builder.append(it).append('\n') }
         builder.append(userScript)
         if (!userScript.endsWith('\n')) builder.append('\n')
         builder.append("# GNUPLATZ managed epilogue\n")
+        builder.append("print \"${EngineMetadata.BLOCK_BEGIN}\"\n")
+        builder.append(
+            "if (exists(\"GPVAL_PLOT\") && exists(\"GPVAL_X_MIN\") && exists(\"GPVAL_TERM_XMIN\")) " +
+                "print sprintf(\"${EngineMetadata.VIEW_PREFIX}$viewFormat\", $viewArgs)\n",
+        )
+        builder.append("show logscale\n")
+        builder.append("print \"${EngineMetadata.BLOCK_END}\"\n")
         builder.append("set output\n")
         return ScriptBundle(builder.toString(), preamble.size)
     }

@@ -23,6 +23,7 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 @RunWith(AndroidJUnit4::class)
 class PlaygroundViewModelInstrumentedTest {
@@ -166,6 +167,135 @@ class PlaygroundViewModelInstrumentedTest {
 
         viewModel.removeDataFile("points.txt")
         assertTrue(viewModel.state.value.dataFiles.isEmpty())
+    }
+
+    private fun newViewModel(): PlaygroundViewModel {
+        var created: PlaygroundViewModel? = null
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            created = PlaygroundViewModel(app)
+        }
+        return created!!
+    }
+
+    @Test
+    fun graphNavigationReRangesWithoutHistoryAndResetRestoresView() = runBlocking {
+        val viewModel = newViewModel()
+        val script = "set xrange [-2:2]\nset yrange [-2:2]\nplot sin(x) with lines"
+        viewModel.onScriptChange(script, script.length, script.length)
+        assertTrue(viewModel.run())
+        val finished = withTimeout(15_000L) {
+            viewModel.state.first { !it.running && it.lastRun != null }
+        }
+        val baseRun = finished.lastRun!!
+        val baseSuccess = baseRun.result as? PlotResult.Success
+            ?: throw AssertionError("initial run failed: ${baseRun.result}")
+        val baseMeta = baseSuccess.metadata ?: throw AssertionError("metadata missing")
+        assertTrue(baseRun.navigable)
+        assertTrue(finished.graphNavigable)
+        assertTrue(finished.graphAtInitialView)
+        assertEquals(1, finished.history.size)
+        assertFalse(finished.previewIsStale)
+        val baselineRevision = finished.graphRevision
+
+        val launched = AtomicBoolean(false)
+        val concurrentBlocked = AtomicBoolean(false)
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            launched.set(viewModel.zoomGraphOut())
+            concurrentBlocked.set(!viewModel.zoomGraphIn())
+        }
+        assertTrue("zoom out should launch a navigation run", launched.get())
+        assertTrue("a second navigation while running must be rejected", concurrentBlocked.get())
+
+        val afterZoom = withTimeout(15_000L) {
+            viewModel.state.first { !it.running && it.graphRevision > baselineRevision }
+        }
+        assertEquals("navigation must not add run history entries", 1, afterZoom.history.size)
+        assertFalse(afterZoom.previewIsStale)
+        val zoomedRun = afterZoom.lastRun!!
+        assertEquals(script, zoomedRun.script)
+        assertEquals("reset baseline must stay the first run's metadata", baseMeta, zoomedRun.initialMetadata)
+        val zoomedSuccess = zoomedRun.result as PlotResult.Success
+        val zoomedMeta = zoomedSuccess.metadata ?: throw AssertionError("metadata missing after zoom")
+        assertEquals(-2.5, zoomedMeta.viewport.xMin, 1e-4)
+        assertEquals(2.5, zoomedMeta.viewport.xMax, 1e-4)
+        assertEquals(-2.5, zoomedMeta.viewport.yMin, 1e-4)
+        assertEquals(2.5, zoomedMeta.viewport.yMax, 1e-4)
+        assertFalse(afterZoom.graphAtInitialView)
+        assertTrue("zooming out must re-render different SVG", zoomedSuccess.svg != baseSuccess.svg)
+
+        val navRevision = afterZoom.graphRevision
+        val resetLaunched = AtomicBoolean(false)
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            resetLaunched.set(viewModel.resetGraphView())
+        }
+        assertTrue("reset should launch a navigation run", resetLaunched.get())
+        val afterReset = withTimeout(15_000L) {
+            viewModel.state.first { !it.running && it.graphRevision > navRevision }
+        }
+        assertEquals(1, afterReset.history.size)
+        val resetRun = afterReset.lastRun!!
+        assertEquals(baseMeta, resetRun.initialMetadata)
+        val resetSuccess = resetRun.result as PlotResult.Success
+        val resetMeta = resetSuccess.metadata!!
+        assertEquals(-2.0, resetMeta.viewport.xMin, 1e-4)
+        assertEquals(2.0, resetMeta.viewport.xMax, 1e-4)
+        assertTrue(afterReset.graphAtInitialView)
+        assertTrue("reset must re-render back to the initial window", resetSuccess.svg != zoomedSuccess.svg)
+
+        // Reset is a no-op once the graph is already at the initial view.
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            assertFalse(viewModel.resetGraphView())
+        }
+    }
+
+    @Test
+    fun failedGraphNavigationKeepsOldGraphAndReportsMessage() = runBlocking {
+        val viewModel = newViewModel()
+        // The conditional loop only runs after gnuplot has updated GPVAL_X_MAX
+        // for a zoomed-out window, so the initial run succeeds while navigation
+        // hits the console-log limit.
+        val script = """
+            set xrange [-2:2]
+            set yrange [-2:2]
+            plot sin(x) with lines
+            if (GPVAL_X_MAX > 2.1) {
+              do for [i=1:20000] {
+                print "navigation-failure-log-padding-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+              }
+            }
+        """.trimIndent()
+        viewModel.onScriptChange(script, script.length, script.length)
+        assertTrue(viewModel.run())
+        val finished = withTimeout(15_000L) {
+            viewModel.state.first { !it.running && it.lastRun != null }
+        }
+        val baseRun = finished.lastRun!!
+        val baseSuccess = baseRun.result as? PlotResult.Success
+            ?: throw AssertionError("initial run failed: ${baseRun.result}")
+        val baseMeta = baseSuccess.metadata ?: throw AssertionError("metadata missing")
+        assertTrue(baseRun.navigable)
+        assertEquals(1, finished.history.size)
+        val baselineRevision = finished.graphRevision
+
+        val launched = AtomicBoolean(false)
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            launched.set(viewModel.zoomGraphOut())
+        }
+        assertTrue(launched.get())
+        val afterFailure = withTimeout(15_000L) {
+            viewModel.state.first { !it.running && it.graphRevision > baselineRevision }
+        }
+        val keptRun = afterFailure.lastRun!!
+        assertTrue("the previous graph must remain displayed", keptRun.result is PlotResult.Success)
+        val keptSuccess = keptRun.result as PlotResult.Success
+        assertTrue("old SVG should be unchanged", keptSuccess.svg == baseSuccess.svg)
+        assertEquals(baseMeta, keptSuccess.metadata)
+        assertTrue(afterFailure.graphAtInitialView)
+        assertEquals(1, afterFailure.history.size)
+        assertEquals(baselineRevision + 1, afterFailure.graphRevision)
+
+        val message = withTimeout(5_000L) { viewModel.messages.first() }
+        assertTrue("unexpected message: $message", message.contains("Could not update the graph"))
     }
 
     private companion object {

@@ -3,15 +3,20 @@ package com.gnuplatz.ui
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
@@ -19,17 +24,26 @@ import androidx.compose.ui.test.pinch
 import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.gnuplatz.engine.PlotMetadata
 import com.gnuplatz.engine.PlotResult
+import com.gnuplatz.engine.PlotViewport
 import com.gnuplatz.ui.playground.GraphPreviewPane
 import com.gnuplatz.ui.theme.GnuplatzTheme
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Before
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Compose-level tests for the vector preview: pinch zoom, drag pan, reset.
+ * Compose-level contract tests for the live graph preview. Gestures and
+ * buttons only request a new gnuplot render; the preview shows real axis
+ * ranges, the transient gesture transform snaps back when a request is
+ * refused, and resetKey clears it after a re-render.
  * Uses a real AndroidSVG render of a small hand-written SVG so the test does
  * not depend on the native engine.
  */
@@ -52,25 +66,46 @@ class PreviewUiTest {
         </svg>
     """.trimIndent()
 
-    @Before
-    fun showPreview() {
-        compose.setContent {
-            GnuplatzTheme(darkTheme = false) {
-                Box(modifier = Modifier.fillMaxSize().padding(12.dp)) {
-                    GraphPreviewPane(
-                        result = PlotResult.Success(
-                            svg = sampleSvg,
-                            elapsedMs = 42L,
-                            warnings = emptyList(),
-                        ),
-                        running = false,
-                        onExportPng = {},
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                }
-            }
-        }
-    }
+    private data class TransformCall(
+        val scale: Double,
+        val offsetX: Double,
+        val offsetY: Double,
+        val width: Int,
+        val height: Int,
+    )
+
+    private fun metadata(
+        xMin: Double = -5.0,
+        xMax: Double = 5.0,
+        yMin: Double = -2.0,
+        yMax: Double = 2.0,
+        is3D: Boolean = false,
+        viewMap: Boolean = false,
+    ): PlotMetadata = PlotMetadata(
+        is3D = is3D,
+        viewMap = viewMap,
+        viewport = PlotViewport(
+            xMin = xMin,
+            xMax = xMax,
+            yMin = yMin,
+            yMax = yMax,
+            zMin = if (is3D) -4.0 else null,
+            zMax = if (is3D) 4.0 else null,
+        ),
+        plotLeft = 80f,
+        plotRight = 720f,
+        plotTop = 80f,
+        plotBottom = 520f,
+        documentWidth = 800f,
+        documentHeight = 600f,
+    )
+
+    private fun success(metadata: PlotMetadata?): PlotResult.Success = PlotResult.Success(
+        svg = sampleSvg,
+        elapsedMs = 42L,
+        warnings = emptyList(),
+        metadata = metadata,
+    )
 
     private fun pinchOpen() {
         compose.onNodeWithContentDescription(previewDescription).performTouchInput {
@@ -86,37 +121,207 @@ class PreviewUiTest {
         compose.waitForIdle()
     }
 
-    @Test
-    fun pinchZoomPanAndResetWork() {
-        // Starts fitted at 1.0x with reset disabled.
-        compose.onNodeWithContentDescription(previewDescription).assertExists()
-        compose.onNodeWithText("1.0×").assertExists()
-        compose.onNodeWithContentDescription("Reset zoom").assertIsNotEnabled()
-
-        // A two-finger spread triples the zoom scale (distance 160 -> 480 px).
-        pinchOpen()
-        compose.waitForIdle()
-        compose.onNodeWithText("1.0×").assertDoesNotExist()
-        compose.onNodeWithContentDescription("Reset zoom").assertIsEnabled()
-
-        // Capture the zoomed vector preview, drag it left, and verify the
-        // rendered pixels actually moved (pan is clamped to the zoomed image).
-        val before = compose.onNodeWithContentDescription(previewDescription)
-            .captureToImage()
-            .asAndroidBitmap()
+    private fun swipeLeft() {
         compose.onNodeWithContentDescription(previewDescription).performTouchInput {
-            swipeLeft(startX = right - 30f, endX = left + 30f, durationMillis = 400L)
+            swipeLeft(startX = right - 40f, endX = left + 40f, durationMillis = 300L)
         }
         compose.waitForIdle()
-        val after = compose.onNodeWithContentDescription(previewDescription)
+    }
+
+    @Test
+    fun navigableGraphShowsRangesButtonsAndReportsGestures() {
+        val zoomIns = AtomicInteger(0)
+        val zoomOuts = AtomicInteger(0)
+        val resets = AtomicInteger(0)
+        val lastTransform = AtomicReference<TransformCall?>(null)
+        val accepted = mutableStateOf(true)
+        val revision = mutableIntStateOf(0)
+
+        compose.setContent {
+            GnuplatzTheme(darkTheme = false) {
+                Box(modifier = Modifier.fillMaxSize().padding(12.dp)) {
+                    GraphPreviewPane(
+                        result = success(metadata()),
+                        running = false,
+                        onExportPng = {},
+                        modifier = Modifier.fillMaxSize(),
+                        navigable = true,
+                        atInitialView = false,
+                        resetKey = revision.intValue,
+                        onZoomIn = { zoomIns.incrementAndGet() },
+                        onZoomOut = { zoomOuts.incrementAndGet() },
+                        onResetView = { resets.incrementAndGet() },
+                        onTransform = { scale, offsetX, offsetY, width, height ->
+                            lastTransform.set(TransformCall(scale, offsetX, offsetY, width, height))
+                            accepted.value
+                        },
+                    )
+                }
+            }
+        }
+
+        // Real axis ranges replace the old static zoom percentage.
+        compose.onNodeWithTag("graph-range").assertTextContains("x -5..5", substring = true)
+        compose.onNodeWithTag("graph-range").assertTextContains("y -2..2", substring = true)
+        compose.onNodeWithText("Pinch or +/- to zoom, drag to pan", substring = true).assertExists()
+
+        compose.onNodeWithContentDescription("Reset view").assertIsEnabled()
+        compose.onNodeWithContentDescription("Zoom out").assertIsEnabled()
+        compose.onNodeWithContentDescription("Zoom in").assertIsEnabled()
+        compose.onNodeWithContentDescription("Zoom out").performClick()
+        compose.onNodeWithContentDescription("Zoom in").performClick()
+        compose.onNodeWithContentDescription("Reset view").performClick()
+        compose.waitForIdle()
+        assertEquals(1, zoomOuts.get())
+        assertEquals(1, zoomIns.get())
+        assertEquals(1, resets.get())
+
+        val initial = compose.onNodeWithContentDescription(previewDescription)
             .captureToImage()
             .asAndroidBitmap()
-        assertFalse("dragging at 3x must visibly pan the rendered graph", before.sameAs(after))
 
-        // Reset returns to the fitted view and disables the button again.
-        compose.onNodeWithContentDescription("Reset zoom").performClick()
+        // A swipe reports a pan (scale 1) through the viewport size.
+        swipeLeft()
+        val pan = lastTransform.get()
+        assertNotNull("drag did not report a transform", pan)
+        assertEquals(1.0, pan!!.scale, 0.05)
+        assertTrue("dragging left should have a negative x offset: ${pan.offsetX}", pan.offsetX < -20.0)
+        assertTrue("dragging horizontally should barely move y: ${pan.offsetY}", Math.abs(pan.offsetY) < 30.0)
+        assertTrue(pan.width > 100 && pan.height > 100)
+        val acceptedPan = compose.onNodeWithContentDescription(previewDescription)
+            .captureToImage()
+            .asAndroidBitmap()
+        assertFalse("accepted gesture must keep its transient transform until re-render", initial.sameAs(acceptedPan))
+
+        // The parent bumps resetKey when the re-rendered graph arrives.
+        compose.runOnIdle { revision.intValue += 1 }
         compose.waitForIdle()
-        compose.onNodeWithText("1.0×").assertExists()
-        compose.onNodeWithContentDescription("Reset zoom").assertIsNotEnabled()
+        val resetAfterRender = compose.onNodeWithContentDescription(previewDescription)
+            .captureToImage()
+            .asAndroidBitmap()
+        assertTrue("a new graph revision must snap the transform back", initial.sameAs(resetAfterRender))
+
+        // A pinch reports scale > 1. When refused it snaps back immediately.
+        accepted.value = false
+        pinchOpen()
+        val pinch = lastTransform.get()
+        assertNotNull("pinch did not report a transform", pinch)
+        assertTrue("pinch open should scale up: ${pinch!!.scale}", pinch.scale > 1.5)
+        val snappedBack = compose.onNodeWithContentDescription(previewDescription)
+            .captureToImage()
+            .asAndroidBitmap()
+        assertTrue("refused gesture must snap back to the fitted view", initial.sameAs(snappedBack))
+    }
+
+    @Test
+    fun nonNavigableGraphDisablesControlsAndIgnoresGestures() {
+        val transforms = AtomicInteger(0)
+        compose.setContent {
+            GnuplatzTheme(darkTheme = false) {
+                Box(modifier = Modifier.fillMaxSize().padding(12.dp)) {
+                    GraphPreviewPane(
+                        result = success(metadata()),
+                        running = false,
+                        onExportPng = {},
+                        modifier = Modifier.fillMaxSize(),
+                        navigable = false,
+                        atInitialView = false,
+                        onZoomIn = {},
+                        onZoomOut = {},
+                        onResetView = {},
+                        onTransform = { _, _, _, _, _ ->
+                            transforms.incrementAndGet()
+                            true
+                        },
+                    )
+                }
+            }
+        }
+
+        compose.onNodeWithTag("graph-range").assertTextContains("x -5..5", substring = true)
+        compose.onNodeWithText("Zoom and pan need a single plot script.", substring = true).assertExists()
+        compose.onNodeWithContentDescription("Zoom out").assertIsNotEnabled()
+        compose.onNodeWithContentDescription("Zoom in").assertIsNotEnabled()
+        compose.onNodeWithContentDescription("Reset view").assertIsNotEnabled()
+        swipeLeft()
+        assertEquals(0, transforms.get())
+    }
+
+    @Test
+    fun runningGraphShowsUpdatingProgressAndDisablesActions() {
+        val transforms = AtomicInteger(0)
+        compose.setContent {
+            GnuplatzTheme(darkTheme = false) {
+                Box(modifier = Modifier.fillMaxSize().padding(12.dp)) {
+                    GraphPreviewPane(
+                        result = success(metadata()),
+                        running = true,
+                        onExportPng = {},
+                        modifier = Modifier.fillMaxSize(),
+                        stale = true,
+                        navigable = true,
+                        atInitialView = false,
+                        onTransform = { _, _, _, _, _ ->
+                            transforms.incrementAndGet()
+                            true
+                        },
+                    )
+                }
+            }
+        }
+
+        // The previous graph stays visible while gnuplot re-renders it.
+        compose.onNodeWithContentDescription(previewDescription).assertExists()
+        compose.onNodeWithTag("graph-updating").assertExists()
+        assertTrue(
+            compose.onAllNodesWithText("Updating graph", substring = true)
+                .fetchSemanticsNodes().isNotEmpty(),
+        )
+        assertTrue(
+            compose.onAllNodesWithText("Earlier run", substring = true)
+                .fetchSemanticsNodes().isNotEmpty(),
+        )
+        compose.onNodeWithContentDescription("Zoom out").assertIsNotEnabled()
+        compose.onNodeWithContentDescription("Zoom in").assertIsNotEnabled()
+        compose.onNodeWithContentDescription("Reset view").assertIsNotEnabled()
+        compose.onNodeWithTag("export-png-button").assertIsNotEnabled()
+        swipeLeft()
+        assertEquals(0, transforms.get())
+    }
+
+    @Test
+    fun threeDAndMapGraphsShowAppropriateHintsAndRanges() {
+        val metadataState = mutableStateOf(metadata(is3D = true, viewMap = false))
+        compose.setContent {
+            GnuplatzTheme(darkTheme = false) {
+                Box(modifier = Modifier.fillMaxSize().padding(12.dp)) {
+                    GraphPreviewPane(
+                        result = success(metadataState.value),
+                        running = false,
+                        onExportPng = {},
+                        modifier = Modifier.fillMaxSize(),
+                        navigable = true,
+                        atInitialView = true,
+                    )
+                }
+            }
+        }
+
+        compose.onNodeWithTag("graph-range").assertTextEquals("x -5..5 · y -2..2 · z -4..4")
+        compose.onNodeWithText("Drag to rotate, pinch or +/- to zoom", substring = true).assertExists()
+        compose.onNodeWithContentDescription("Reset view").assertIsNotEnabled()
+
+        // A contour map viewed from above pans in 2D and hides the z range.
+        compose.runOnIdle {
+            metadataState.value = metadata(is3D = true, viewMap = true)
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("graph-range").assertTextEquals("x -5..5 · y -2..2")
+        compose.onNodeWithText("Pinch or +/- to zoom, drag to pan", substring = true).assertExists()
+        assertTrue(
+            compose.onAllNodesWithText("Drag to rotate", substring = true)
+                .fetchSemanticsNodes()
+                .isEmpty(),
+        )
     }
 }

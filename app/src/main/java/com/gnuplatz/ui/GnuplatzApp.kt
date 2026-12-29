@@ -9,6 +9,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.automirrored.rounded.ShowChart
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -17,6 +18,7 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -25,6 +27,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
@@ -37,12 +42,14 @@ import com.gnuplatz.data.ScriptEntity
 import com.gnuplatz.ui.components.ConfirmDialog
 import com.gnuplatz.ui.examples.ExamplesScreen
 import com.gnuplatz.ui.library.LibraryRoute
+import com.gnuplatz.ui.playground.GraphRoute
 import com.gnuplatz.ui.playground.PlaygroundRoute
 import com.gnuplatz.ui.playground.PlaygroundViewModel
 import com.gnuplatz.ui.reference.ReferenceScreen
 
 private object Routes {
     const val PLAYGROUND = "playground"
+    const val GRAPH = "graph"
     const val EXAMPLES = "examples"
     const val LIBRARY = "library"
     const val SYNTAX = "syntax"
@@ -54,6 +61,7 @@ private enum class Destination(
     val icon: ImageVector,
 ) {
     PLAYGROUND(Routes.PLAYGROUND, "Playground", Icons.Rounded.Edit),
+    GRAPH(Routes.GRAPH, "Graph", Icons.AutoMirrored.Rounded.ShowChart),
     EXAMPLES(Routes.EXAMPLES, "Examples", Icons.Rounded.AutoAwesome),
     LIBRARY(Routes.LIBRARY, "Library", Icons.Rounded.FolderOpen),
     SYNTAX(Routes.SYNTAX, "Syntax", Icons.Rounded.Code),
@@ -66,6 +74,15 @@ fun GnuplatzApp() {
     val context = LocalContext.current
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: Routes.PLAYGROUND
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(lifecycleOwner, playgroundViewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) playgroundViewModel.flushDraft()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     var pendingExample by remember { mutableStateOf<GnuplotExample?>(null) }
     var pendingScript by remember { mutableStateOf<ScriptEntity?>(null) }
@@ -140,6 +157,13 @@ fun GnuplatzApp() {
                 PlaygroundRoute(
                     viewModel = playgroundViewModel,
                     onOpenExamples = { navigateTo(Routes.EXAMPLES) },
+                    onShowGraph = { navigateTo(Routes.GRAPH) },
+                )
+            }
+            composable(Routes.GRAPH) {
+                GraphRoute(
+                    viewModel = playgroundViewModel,
+                    onOpenPlayground = { navigateTo(Routes.PLAYGROUND) },
                 )
             }
             composable(Routes.EXAMPLES) {
